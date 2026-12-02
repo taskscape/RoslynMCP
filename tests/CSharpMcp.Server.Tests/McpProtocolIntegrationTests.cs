@@ -13,6 +13,36 @@ namespace CSharpMcp.Tests;
 /// </summary>
 public sealed class McpProtocolIntegrationTests
 {
+    [Fact]
+    public async Task ServerIgnoresApplicationSettingsInTheLaunchDirectory()
+    {
+        var testRoot = Directory.CreateTempSubdirectory("CSharpMCP-LaunchDirectory-");
+        try
+        {
+            File.WriteAllText(Path.Combine(testRoot.FullName, "appsettings.json"), "{\"ConnectionStrings\":");
+            var transport = new StdioClientTransport(new StdioClientTransportOptions
+            {
+                Name = "launch-directory-isolation-test",
+                Command = "dotnet",
+                Arguments = [typeof(McpToolResponse).Assembly.Location],
+                WorkingDirectory = testRoot.FullName,
+                EnvironmentVariables = new Dictionary<string, string?>
+                {
+                    ["CSHARPMCP_LOG_DIRECTORY"] = Path.Combine(testRoot.FullName, "logs"),
+                    ["CSHARPMCP_TOOL_GROUPS"] = ""
+                }
+            });
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            await using var client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token);
+            Assert.Equal(32, (await client.ListToolsAsync(cancellationToken: timeout.Token)).Count);
+        }
+        finally
+        {
+            testRoot.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -193,6 +223,7 @@ public sealed class McpProtocolIntegrationTests
         Assert.True(GetDataSchema(tools, "find_references").TryGetProperty("references", out _));
         Assert.True(GetDataSchema(tools, "project_dependencies").TryGetProperty("namespaceEdges", out _));
         Assert.True(GetDataSchema(tools, "rename_preview").TryGetProperty("nextCursor", out _));
+        Assert.True(GetDataSchema(tools, "rename_preview").TryGetProperty("documentMoves", out _));
 
         var trustedPathsTool = Assert.Single(tools, tool => tool.Name == "list_trusted_paths");
         Assert.Equal("List trusted paths", trustedPathsTool.Title);

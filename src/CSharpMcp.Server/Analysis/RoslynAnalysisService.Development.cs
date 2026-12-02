@@ -405,14 +405,12 @@ internal sealed partial class RoslynAnalysisService
 
         var lifetimeFilter = ParseFilters(lifetimes, ["singleton", "scoped", "transient", "unknown"], nameof(lifetimes));
         var limit = BoundLimit(maxResults);
-        var registrations = await FindDiRegistrationsAsync(snapshot.Solution, projectName, limit * 2, cancellationToken).ConfigureAwait(false);
-        var filtered = registrations
-            .Where(registration => serviceType is null || SymbolEqualityComparer.Default.Equals(registration.ServiceType, serviceType))
-            .Where(registration => lifetimeFilter.Count == 0 || lifetimeFilter.Contains(registration.Lifetime))
-            .Take(limit)
-            .ToArray();
+        var registrations = await FindDiRegistrationsAsync(snapshot.Solution, projectName,
+            (service, _, lifetime) => (serviceType is null || SymbolEqualityComparer.Default.Equals(service, serviceType)) &&
+                (lifetimeFilter.Count == 0 || lifetimeFilter.Contains(lifetime)),
+            limit + 1, cancellationToken).ConfigureAwait(false);
         var results = new List<object>();
-        foreach (var registration in filtered)
+        foreach (var registration in registrations.Take(limit))
         {
             results.Add(new
             {
@@ -436,7 +434,7 @@ internal sealed partial class RoslynAnalysisService
             serviceFilter = serviceType is null ? null : SymbolResolver.GetStableId(serviceType),
             registrations = results,
             limitation = "Compiler-bound invocation shapes are exact; custom registration extensions and runtime container mutation remain convention evidence."
-        }, results.Count, registrations.Count > results.Count, snapshot);
+        }, results.Count, registrations.Count > limit, snapshot);
     }
 
     /// <summary>
@@ -458,61 +456,42 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var reachabilityProject = string.IsNullOrWhiteSpace(fromProject)
-            ? SelectProjects(snapshot.Solution, projectName).FirstOrDefault()
+            ? type.DeclaringSyntaxReferences.Select(reference => snapshot.Solution.GetDocument(reference.SyntaxTree)?.Project)
+                .FirstOrDefault(project => project is not null) ?? SelectProjects(snapshot.Solution, projectName).FirstOrDefault()
             : SelectProjects(snapshot.Solution, fromProject).Single();
         var reachabilityCompilation = reachabilityProject is null
             ? null
             : await reachabilityProject.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
         var constructors = new List<object>();
-        foreach (var constructor in type.InstanceConstructors.Where(constructor => !constructor.IsImplicitlyDeclared))
+        foreach (var constructor in type.InstanceConstructors)
         {
             constructors.Add(new
             {
                 symbol = await DescribeSymbolAsync(constructor, snapshot.Solution, cancellationToken).ConfigureAwait(false),
+                constructor.IsImplicitlyDeclared,
                 accessibleFromProject = reachabilityCompilation?.IsSymbolAccessibleWithin(constructor, reachabilityCompilation.Assembly) ?? false,
                 parameters = constructor.Parameters.Select(DescribeParameter).ToArray()
             });
         }
 
         var resultLimit = BoundLimit(maxResults);
+        var factoryMethods = await FindFactoryMethodsAsync(snapshot.Solution, type, resultLimit + 1, cancellationToken).ConfigureAwait(false);
         var factories = new List<object>();
-        foreach (var project in snapshot.Solution.Projects.Where(project => project.Language == LanguageNames.CSharp))
+        foreach (var method in factoryMethods.Take(resultLimit))
         {
-            foreach (var document in project.Documents)
+            factories.Add(new
             {
-                var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
-                var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
-                if (root is null || model is null)
-                {
-                    continue;
-                }
-
-                foreach (var declaration in root.DescendantNodes().OfType<MethodDeclarationSyntax>())
-                {
-                    if (model.GetDeclaredSymbol(declaration, cancellationToken) is not IMethodSymbol method ||
-                        !method.IsStatic ||
-                        !SymbolEqualityComparer.Default.Equals(method.ReturnType, type))
-                    {
-                        continue;
-                    }
-
-                    factories.Add(new
-                    {
-                        symbol = await DescribeSymbolAsync(method, snapshot.Solution, cancellationToken).ConfigureAwait(false),
-                        accessibleFromProject = reachabilityCompilation?.IsSymbolAccessibleWithin(method, reachabilityCompilation.Assembly) ?? false,
-                        parameters = method.Parameters.Select(DescribeParameter).ToArray()
-                    });
-                    if (factories.Count >= resultLimit)
-                    {
-                        break;
-                    }
-                }
-            }
+                symbol = await DescribeSymbolAsync(method, snapshot.Solution, cancellationToken).ConfigureAwait(false),
+                accessibleFromProject = reachabilityCompilation?.IsSymbolAccessibleWithin(method, reachabilityCompilation.Assembly) ?? false,
+                parameters = method.Parameters.Select(DescribeParameter).ToArray()
+            });
         }
 
-        var registrations = (await FindDiRegistrationsAsync(snapshot.Solution, projectName: null, resultLimit, cancellationToken).ConfigureAwait(false))
-            .Where(registration => SymbolEqualityComparer.Default.Equals(registration.ServiceType, type) ||
-                                   SymbolEqualityComparer.Default.Equals(registration.ImplementationType, type))
+        var matchingRegistrations = await FindDiRegistrationsAsync(snapshot.Solution, projectName: null,
+            (service, implementation, _) => SymbolEqualityComparer.Default.Equals(service, type) ||
+                SymbolEqualityComparer.Default.Equals(implementation, type),
+            resultLimit + 1, cancellationToken).ConfigureAwait(false);
+        var registrations = matchingRegistrations.Take(resultLimit)
             .Select(registration => new
             {
                 registration.Lifetime,
@@ -541,7 +520,41 @@ internal sealed partial class RoslynAnalysisService
             factories,
             dependencyInjectionRegistrations = registrations,
             requiredMembers
-        }, constructors.Count + factories.Count + registrations.Length + requiredMembers.Length, false, snapshot);
+        }, constructors.Count + factories.Count + registrations.Length + requiredMembers.Length,
+            factoryMethods.Count > resultLimit || matchingRegistrations.Count > resultLimit, snapshot);
+    }
+
+    private static async Task<IReadOnlyList<IMethodSymbol>> FindFactoryMethodsAsync(
+        Solution solution,
+        INamedTypeSymbol type,
+        int maxResults,
+        CancellationToken cancellationToken)
+    {
+        var factories = new List<IMethodSymbol>();
+        foreach (var document in SelectProjects(solution, projectName: null).SelectMany(project => project.Documents))
+        {
+            var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            if (root is null || model is null)
+            {
+                continue;
+            }
+
+            foreach (var declaration in root.DescendantNodes().OfType<MethodDeclarationSyntax>())
+            {
+                if (model.GetDeclaredSymbol(declaration, cancellationToken) is IMethodSymbol { IsStatic: true } method &&
+                    SymbolEqualityComparer.Default.Equals(method.ReturnType, type))
+                {
+                    factories.Add(method);
+                    if (factories.Count >= maxResults)
+                    {
+                        return factories;
+                    }
+                }
+            }
+        }
+
+        return factories;
     }
 
     private static Microsoft.CodeAnalysis.Text.TextSpan GetSignatureSpan(SyntaxNode syntax)
@@ -637,6 +650,7 @@ internal sealed partial class RoslynAnalysisService
     private static async Task<IReadOnlyList<DiRegistration>> FindDiRegistrationsAsync(
         Solution solution,
         string? projectName,
+        Func<INamedTypeSymbol?, INamedTypeSymbol?, string, bool> matchesRegistration,
         int maxResults,
         CancellationToken cancellationToken)
     {
@@ -704,6 +718,11 @@ internal sealed partial class RoslynAnalysisService
                             _ => null
                         };
                         implementation ??= returnedType;
+                    }
+
+                    if (!matchesRegistration(service, implementation, lifetime))
+                    {
+                        continue;
                     }
 
                     results.Add(new DiRegistration(

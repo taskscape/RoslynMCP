@@ -58,6 +58,30 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         Assert.Equal(102, await RunPreviewAsync(result));
     }
 
+    [Theory]
+    [InlineData("Next()", 1)]
+    [InlineData("42", 0)]
+    public async Task SignaturePreviewFlagsDiscardedArgumentsThatCanAffectBehavior(string argument, int expectedReviewCount)
+    {
+        WriteSource("Program.cs", $$"""
+            namespace PreviewFixture;
+            public static class Program
+            {
+                private static int counter;
+                private static int Next() => ++counter;
+                private static void Target(int keep, int discard) { }
+                public static void Run() => Target(1, {{argument}});
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Program.Target(System.Int32,System.Int32)", signature: "(int keep)");
+        var conflicts = result.GetProperty("conflicts");
+        Assert.Equal(expectedReviewCount != 0, conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Equal(expectedReviewCount, conflicts.GetProperty("removedArgumentReviewCount").GetInt32());
+        Assert.Equal(expectedReviewCount, conflicts.GetProperty("manualReviewLocations").GetArrayLength());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+    }
+
     [Fact]
     public async Task SignaturePreviewPreservesExpandedParamsAndComposesNestedCalls()
     {
@@ -154,6 +178,45 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Subject.cs")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RenamePreviewReportsOnePhysicalFileMove(bool linked)
+    {
+        const string source = "namespace PreviewFixture; public class Subject { }";
+        WriteSource("Subject.cs", source);
+        var workspacePath = ProjectPath;
+        if (linked)
+        {
+            foreach (var project in new[] { "One", "Two" })
+            {
+                Directory.CreateDirectory(Path.Combine(root, project));
+                WriteSource(Path.Combine(project, $"{project}.csproj"), """
+                    <Project Sdk="Microsoft.NET.Sdk">
+                      <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                      <ItemGroup><Compile Include="../Subject.cs" Link="Subject.cs" /></ItemGroup>
+                    </Project>
+                    """);
+            }
+
+            workspacePath = Path.Combine(root, "PreviewFixture.slnx");
+            File.WriteAllText(workspacePath, """
+                <Solution>
+                  <Project Path="One/One.csproj" />
+                  <Project Path="Two/Two.csproj" />
+                </Solution>
+                """);
+        }
+
+        var result = await PreviewAsync("T:PreviewFixture.Subject", newName: "Replacement", workspacePath: workspacePath,
+            projectName: linked ? "One" : null, renameFile: true);
+        var move = Assert.Single(result.GetProperty("documentMoves").EnumerateArray());
+        Assert.Equal(Path.Combine(root, "Subject.cs"), move.GetProperty("OldFile").GetString());
+        Assert.Equal(Path.Combine(root, "Replacement.cs"), move.GetProperty("NewFile").GetString());
+        Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Subject.cs")));
+        Assert.False(File.Exists(Path.Combine(root, "Replacement.cs")));
+    }
+
     [Fact]
     public async Task DiagnosticDeltaIgnoresLineMovementAndCountsDuplicateOccurrences()
     {
@@ -199,26 +262,65 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         Assert.Equal(6, resolved.GetProperty("Line").GetInt32());
     }
 
+    [Fact]
+    public async Task DiagnosticDeltaKeepsDistinctDeclarationsAndPrioritizesErrors()
+    {
+        const string before = """
+            public static class Source
+            {
+                public static void First() { Missing(); }
+                public static void Second() { }
+            }
+            """;
+        WriteSource("Source.cs", before);
+        var baseline = await DiagnosticsDeltaAsync(minimumSeverity: "warning");
+        var token = baseline.GetProperty("baselineToken").GetString();
+
+        const string after = """
+            public static class Source
+            {
+                public static void First() { }
+                public static void Second() { Missing(); int unused; }
+            }
+            """;
+        WriteSource("Source.cs", after);
+        await WaitForSourceAsync(after);
+
+        var delta = await DiagnosticsDeltaAsync(token, minimumSeverity: "warning");
+        Assert.Equal(2, delta.GetProperty("introduced").GetArrayLength());
+        var resolved = Assert.Single(delta.GetProperty("resolved").EnumerateArray());
+        Assert.Equal(3, resolved.GetProperty("Line").GetInt32());
+
+        var limited = await DiagnosticsDeltaAsync(token, minimumSeverity: "warning", maxResults: 1);
+        var introduced = Assert.Single(limited.GetProperty("introduced").EnumerateArray());
+        Assert.Equal("CS0103", introduced.GetProperty("Id").GetString());
+        Assert.Equal("Error", introduced.GetProperty("Severity").GetString());
+        Assert.Equal(4, introduced.GetProperty("Line").GetInt32());
+    }
+
     private async Task<JsonElement> PreviewAsync(
         string symbol,
         string? newName = null,
         string? signature = null,
         string? cursor = null,
         int maxResults = 50,
-        bool renameInComments = false)
+        bool renameInComments = false,
+        string? workspacePath = null,
+        string? projectName = null,
+        bool renameFile = false)
     {
         var result = await analysis.GetRenamePreviewAsync(
-            ProjectPath, symbol, signature is null ? "rename" : "signature", newName, signature, projectName: null,
-            renameInStrings: false, renameInComments, renameOverloads: false, renameFile: false, expectedFingerprint: null,
+            workspacePath ?? ProjectPath, symbol, signature is null ? "rename" : "signature", newName, signature, projectName,
+            renameInStrings: false, renameInComments, renameOverloads: false, renameFile, expectedFingerprint: null,
             cursor, maxResults, CancellationToken.None);
         return JsonSerializer.SerializeToElement(result).GetProperty("Data");
     }
 
-    private async Task<JsonElement> DiagnosticsDeltaAsync(string? token = null)
+    private async Task<JsonElement> DiagnosticsDeltaAsync(string? token = null, string minimumSeverity = "error", int maxResults = 50)
     {
         var result = await analysis.GetDiagnosticsDeltaAsync(
-            ProjectPath, token, projectName: null, minimumSeverity: "error", includeAnalyzers: false,
-            maxResults: 50, CancellationToken.None);
+            ProjectPath, token, projectName: null, minimumSeverity, includeAnalyzers: false,
+            maxResults, CancellationToken.None);
         return JsonSerializer.SerializeToElement(result).GetProperty("Data");
     }
 

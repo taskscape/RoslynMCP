@@ -1,7 +1,9 @@
 using System.Xml.Linq;
 using CSharpMcp.Workspace;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 
 namespace CSharpMcp.Analysis;
 
@@ -196,7 +198,7 @@ internal sealed partial class RoslynAnalysisService
             limitations = new[]
             {
                 "Candidates require review; no source reference does not prove runtime removability.",
-                "Reflection, configuration, Razor/XAML binding, database contracts, serialization conventions, and dynamically loaded code may not produce Roslyn references.",
+                "Reflection, configuration, Razor/XAML binding, database contracts, serialization conventions, dynamically loaded code, and compiler patterns outside deconstruction may lack indexed references.",
                 "Public and protected candidates are flagged externally-visible and must receive contract review before removal.",
                 "Self-recursion is reported separately and does not make an otherwise unreachable method production-referenced."
             }
@@ -246,26 +248,15 @@ internal sealed partial class RoslynAnalysisService
                 }
 
                 scannedDocuments++;
-                foreach (var name in root.DescendantNodes(descendIntoTrivia: true).OfType<SimpleNameSyntax>())
+                foreach (var (referencedSymbol, node) in EnumerateAuditReferences(root, semanticModel, candidateNames, cancellationToken))
                 {
-                    if (!candidateNames.Contains(name.Identifier.ValueText))
-                    {
-                        continue;
-                    }
-
-                    var referencedSymbol = semanticModel.GetSymbolInfo(name, cancellationToken).Symbol;
-                    if (referencedSymbol is null)
-                    {
-                        continue;
-                    }
-
                     var referencedKey = CreateSymbolKey(referencedSymbol);
                     if (!symbolsByKey.TryGetValue(referencedKey, out var state))
                     {
                         continue;
                     }
 
-                    var enclosingSymbol = semanticModel.GetEnclosingSymbol(name.SpanStart, cancellationToken);
+                    var enclosingSymbol = semanticModel.GetEnclosingSymbol(node.SpanStart, cancellationToken);
                     if (IsSelfReference(enclosingSymbol, state.Symbol, referencedKey))
                     {
                         state.SelfReferenceCount++;
@@ -286,13 +277,74 @@ internal sealed partial class RoslynAnalysisService
                     {
                         state.ReferenceExamples.Add(new ReferenceDescriptor(
                             isTestReference ? "test-project" : "production-project",
-                            await CreatePositionAsync(document, name.GetLocation(), cancellationToken).ConfigureAwait(false)));
+                            await CreatePositionAsync(document, node.GetLocation(), cancellationToken).ConfigureAwait(false)));
                     }
                 }
             }
         }
 
         return scannedDocuments;
+    }
+
+    private static IEnumerable<(ISymbol Symbol, SyntaxNode Node)> EnumerateAuditReferences(
+        SyntaxNode root,
+        SemanticModel model,
+        IReadOnlySet<string> candidateNames,
+        CancellationToken cancellationToken)
+    {
+        var includeDeconstruction = candidateNames.Contains("Deconstruct");
+        foreach (var node in root.DescendantNodes(descendIntoTrivia: true))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (node is SimpleNameSyntax name && candidateNames.Contains(name.Identifier.ValueText) &&
+                model.GetSymbolInfo(name, cancellationToken).Symbol is { } symbol)
+            {
+                yield return (symbol, node);
+            }
+
+            if (!includeDeconstruction)
+            {
+                continue;
+            }
+
+            var deconstruction = node switch
+            {
+                AssignmentExpressionSyntax { Left: DeclarationExpressionSyntax or TupleExpressionSyntax } assignment => model.GetDeconstructionInfo(assignment),
+                ForEachVariableStatementSyntax loop => model.GetDeconstructionInfo(loop),
+                _ => (DeconstructionInfo?)null
+            };
+            if (deconstruction is { } boundDeconstruction)
+            {
+                foreach (var method in EnumerateDeconstructionMethods(boundDeconstruction))
+                {
+                    yield return (method, node);
+                }
+            }
+            else if (node is RecursivePatternSyntax { PositionalPatternClause: not null } &&
+                model.GetOperation(node, cancellationToken) is IRecursivePatternOperation { DeconstructSymbol: IMethodSymbol patternMethod })
+            {
+                yield return (patternMethod, node);
+            }
+        }
+    }
+
+    private static IEnumerable<IMethodSymbol> EnumerateDeconstructionMethods(DeconstructionInfo deconstruction)
+    {
+        if (deconstruction.Method is { } method)
+        {
+            yield return method;
+        }
+
+        if (!deconstruction.Nested.IsDefaultOrEmpty)
+        {
+            foreach (var nested in deconstruction.Nested)
+            {
+                foreach (var nestedMethod in EnumerateDeconstructionMethods(nested))
+                {
+                    yield return nestedMethod;
+                }
+            }
+        }
     }
 
     /// <summary>

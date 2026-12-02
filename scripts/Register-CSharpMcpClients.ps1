@@ -11,6 +11,8 @@ param(
 
     [string] $StatePath,
 
+    [string] $RecoveryPath,
+
     [switch] $InstallSkills,
 
     [string] $SkillsUserProfilePath,
@@ -39,6 +41,13 @@ if ([System.IO.Path]::GetExtension($resolvedServerPath) -ine '.exe')
     throw 'ServerPath must identify the installed self-contained .exe, not a DLL, document, or source file.'
 }
 
+if ([string]::IsNullOrWhiteSpace($RecoveryPath))
+{
+    $RecoveryPath = Get-RegistrationRecoveryPath -ServerPath $resolvedServerPath
+}
+$RecoveryPath = [System.IO.Path]::GetFullPath($RecoveryPath)
+if ($RecoveryPath -ieq $resolvedStatePath) { throw 'Registration state and uninstall recovery state must use separate files.' }
+
 $previousState = $null
 $clientRegistrations = [ordered]@{}
 if (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf)
@@ -50,6 +59,31 @@ if (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf)
         foreach ($registration in $previousState.Registrations)
         {
             if ($registration.Client -in @('Codex', 'Claude'))
+            {
+                $clientRegistrations[$registration.Client] = $registration
+            }
+        }
+    }
+}
+$recoveryState = $null
+$recoverableRegistrations = [ordered]@{}
+if ([System.IO.File]::Exists($RecoveryPath))
+{
+    try { $recoveryState = Get-Content -LiteralPath $RecoveryPath -Raw | ConvertFrom-Json }
+    catch { Write-Warning "Could not read the previous uninstall recovery record at '$RecoveryPath': $($_.Exception.Message)" }
+}
+if ($null -ne $recoveryState -and $recoveryState.PSObject.Properties['ServerPath'] -and
+    $recoveryState.PSObject.Properties['Registrations'] -and [string] $recoveryState.ServerPath -ieq $resolvedServerPath)
+{
+    foreach ($registration in $recoveryState.Registrations)
+    {
+        if ($registration.Client -in @('Codex', 'Claude') -and
+            ([bool] $registration.InstalledByInstaller -or (Test-PendingClientRegistration -Registration $registration)))
+        {
+            $recoverableRegistrations[$registration.Client] = $registration
+            $previousRegistration = $clientRegistrations[$registration.Client]
+            if ($null -eq $previousRegistration -or
+                (-not $previousRegistration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $previousRegistration)))
             {
                 $clientRegistrations[$registration.Client] = $registration
             }
@@ -71,26 +105,7 @@ function Save-RegistrationState
         Registrations = @($results.ToArray()) + @($clientRegistrations.Values)
         Diagnostics = @($diagnostics)
     }
-    $stateDirectory = Split-Path -Parent $resolvedStatePath
-    New-Item -ItemType Directory -Force -Path $stateDirectory | Out-Null
-    $temporaryStatePath = "$resolvedStatePath.$([guid]::NewGuid().ToString('N')).tmp"
-    try
-    {
-        $state | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temporaryStatePath -Encoding UTF8
-        # Setup uses Windows PowerShell 5.1 / .NET Framework, which has no overwrite Move overload.
-        if (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf)
-        {
-            [System.IO.File]::Replace($temporaryStatePath, $resolvedStatePath, [NullString]::Value)
-        }
-        else
-        {
-            [System.IO.File]::Move($temporaryStatePath, $resolvedStatePath)
-        }
-    }
-    finally
-    {
-        if (Test-Path -LiteralPath $temporaryStatePath) { Remove-Item -LiteralPath $temporaryStatePath -Force }
-    }
+    Write-RegistrationJson -Path $resolvedStatePath -State $state
     if ($AppendHistory)
     {
         Add-Content -LiteralPath "$resolvedStatePath.jsonl" -Value ($state | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
@@ -106,10 +121,11 @@ function Invoke-ExternalCommand
         [Parameter(Mandatory)]
         [string[]] $Arguments,
 
-        [switch] $UseUserScope
+        [switch] $UseUserScope,
+        [int] $TimeoutMilliseconds = 20000
     )
 
-    $result = Invoke-ClientCommand -Command $Command -Arguments $Arguments -UseUserScope:$UseUserScope
+    $result = Invoke-ClientCommand -Command $Command -Arguments $Arguments -UseUserScope:$UseUserScope -TimeoutMilliseconds $TimeoutMilliseconds
     if ($result.ExitCode -ne 0)
     {
         $diagnostics.Add([pscustomobject]@{
@@ -117,6 +133,7 @@ function Invoke-ExternalCommand
             Command = $Command.Name
             Operation = $Arguments[0..([Math]::Min(2, $Arguments.Length - 1))] -join ' '
             ExitCode = $result.ExitCode
+            TimedOut = $result.TimedOut
             Output = $result.Output
         })
     }
@@ -134,7 +151,7 @@ function Get-ClientRegistration
     for ($attempt = 1; $attempt -le 3; $attempt++)
     {
         $lookup = Invoke-ExternalCommand -Command $Command -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
-        $absent = ($lookup.Output -join "`n") -match '(?im)^\s*(?:Error:\s*)?(?:No MCP server named [''" ]*csharp_roslyn[''" ]* found\.?|No MCP server found with name:?[ ''"]*csharp_roslyn[''" ]*\.?)\s*$'
+        $absent = Test-ClientRegistrationAbsent -Result $lookup
         if ($lookup.ExitCode -eq 0 -or ($absent -and -not $VerifyAdd))
         {
             return [pscustomobject]@{ Result = $lookup; Absent = $lookup.ExitCode -ne 0 -and $absent }
@@ -229,29 +246,23 @@ function Register-Client
         }
     }
 
+    # Keep ownership evidence before the external command can change the client's configuration.
+    $pending = [pscustomobject]@{
+        Client = $ClientName
+        CommandFound = $true
+        Status = 'verification-pending'
+        InstalledByInstaller = $false
+        AwaitingVerification = $true
+        Details = 'The user-scope lookup found no existing registration. The installer will attempt to add one.'
+    }
+    $clientRegistrations[$ClientName] = $pending
+    Save-RegistrationState
+
     $registration = Invoke-ExternalCommand -Command $command -Arguments $arguments -UseUserScope
-    if ($registration.ExitCode -eq 0)
+    $verification = Get-ClientRegistration -Command $command -VerifyAdd
+    if ($verification.Result.ExitCode -eq 0 -and
+        (Test-InstalledServerRegistration -Output $verification.Result.Output -ServerPath $resolvedServerPath -Client $ClientName))
     {
-        $pending = [pscustomobject]@{
-            Client = $ClientName
-            CommandFound = $true
-            Status = 'verification-pending'
-            InstalledByInstaller = $false
-            AwaitingVerification = $true
-            Details = 'The add command succeeded. Read-back has yet to confirm the installed server and scope.'
-        }
-        $clientRegistrations[$ClientName] = $pending
-        Save-RegistrationState
-
-        $verification = Get-ClientRegistration -Command $command -VerifyAdd
-        if ($verification.Result.ExitCode -ne 0 -or
-            -not (Test-InstalledServerRegistration -Output $verification.Result.Output -ServerPath $resolvedServerPath -Client $ClientName))
-        {
-            $pending.Status = 'verification-failed'
-            $pending.Details = 'The add command succeeded but the installed server path and scope could not be verified. The next repair can verify ownership.'
-            return $pending
-        }
-
         return [pscustomobject]@{
             Client = $ClientName
             CommandFound = $true
@@ -259,6 +270,13 @@ function Register-Client
             InstalledByInstaller = $true
             Details = 'The installer added the csharp_roslyn MCP registration.'
         }
+    }
+
+    if ($registration.ExitCode -eq 0 -or -not $verification.Absent -or $registration.TimedOut)
+    {
+        $pending.Status = 'verification-failed'
+        $pending.Details = "Could not verify the installed server path and scope after add exited with code $($registration.ExitCode). The next repair can verify ownership."
+        return $pending
     }
 
     return [pscustomobject]@{
@@ -335,7 +353,7 @@ if ($RestoreApiCompat)
     {
         if ($registrationCmdlet.ShouldProcess('ApiCompat', "Restore the optional tool manifest '$manifestPath'"))
         {
-            $restore = Invoke-ExternalCommand -Command $dotnet -Arguments @('tool', 'restore', '--tool-manifest', $manifestPath)
+            $restore = Invoke-ExternalCommand -Command $dotnet -Arguments @('tool', 'restore', '--tool-manifest', $manifestPath) -TimeoutMilliseconds 120000
             $results.Add([pscustomobject]@{
                 Client = 'ApiCompat'
                 CommandFound = $true
@@ -370,6 +388,25 @@ if ($Client -in @('Claude', 'Both'))
 if ($registrationCmdlet.ShouldProcess($resolvedStatePath, 'Write MCP client registration state'))
 {
     Save-RegistrationState -AppendHistory
+
+    $hasRecoveredRegistration = $false
+    foreach ($name in @($recoverableRegistrations.Keys))
+    {
+        if ($Client -in @('Both', $name) -and $clientRegistrations[$name].Status -in @('already-configured', 'registered'))
+        {
+            $recoverableRegistrations.Remove($name)
+            $hasRecoveredRegistration = $true
+        }
+    }
+    if ($hasRecoveredRegistration)
+    {
+        if ($recoverableRegistrations.Count -eq 0) { [System.IO.File]::Delete($RecoveryPath) }
+        else
+        {
+            $recoveryState.Registrations = @($recoverableRegistrations.Values)
+            Write-RegistrationJson -Path $RecoveryPath -State $recoveryState
+        }
+    }
 }
 
 foreach ($result in @($results.ToArray()) + @($clientRegistrations.Values))

@@ -22,10 +22,11 @@ internal sealed partial class RoslynAnalysisService
         int column,
         bool includeCandidates,
         int maxCandidates,
+        string? projectName,
         CancellationToken cancellationToken)
     {
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
-        var document = FindDocument(snapshot.Solution, documentPath);
+        var document = FindDocument(SelectProjects(snapshot.Solution, projectName), documentPath);
         var (model, root, position) = await GetSemanticPositionAsync(document, line, column, cancellationToken).ConfigureAwait(false);
         var token = root.FindToken(position, findInsideTrivia: true);
         var nodes = token.Parent?.AncestorsAndSelf() ?? [];
@@ -100,17 +101,18 @@ internal sealed partial class RoslynAnalysisService
         int line,
         int column,
         int maxCandidates,
+        string? projectName,
         CancellationToken cancellationToken)
     {
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
-        var document = FindDocument(snapshot.Solution, documentPath);
+        var document = FindDocument(SelectProjects(snapshot.Solution, projectName), documentPath);
         var (model, root, position) = await GetSemanticPositionAsync(document, line, column, cancellationToken).ConfigureAwait(false);
         var token = root.FindToken(position, findInsideTrivia: true);
-        var operation = FindCallableOperation(model, token.Parent, cancellationToken)
+        var (syntax, operation) = FindCallableOperation(model, token.Parent, cancellationToken)
             ?? throw new ArgumentException("The requested position is not inside a supported invocation, construction, indexer, or operator expression.", nameof(line));
 
         var target = GetOperationTarget(operation);
-        var symbolInfo = model.GetSymbolInfo(operation.Syntax, cancellationToken);
+        var symbolInfo = model.GetSymbolInfo(syntax, cancellationToken);
         var candidateLimit = BoundLimit(maxCandidates);
         var candidates = symbolInfo.CandidateSymbols.Take(candidateLimit).ToArray();
         var candidateDescriptors = new List<SymbolDescriptor>(candidates.Length);
@@ -148,7 +150,7 @@ internal sealed partial class RoslynAnalysisService
             _ => null
         };
         var method = target as IMethodSymbol;
-        var localDiagnostics = model.GetDiagnostics(operation.Syntax.Span, cancellationToken)
+        var localDiagnostics = model.GetDiagnostics(syntax.Span, cancellationToken)
             .Where(diagnostic => diagnostic.Severity >= DiagnosticSeverity.Warning)
             .Select(diagnostic => new
             {
@@ -161,8 +163,9 @@ internal sealed partial class RoslynAnalysisService
 
         var data = new
         {
-            operationKind = operation.Kind.ToString(),
-            expression = Trim(operation.Syntax.ToString(), MaximumExcerptLength),
+            project = document.Project.Name,
+            operationKind = (operation?.Kind ?? OperationKind.Invalid).ToString(),
+            expression = Trim(syntax.ToString(), MaximumExcerptLength),
             target = target is null
                 ? null
                 : await DescribeSymbolAsync(target, snapshot.Solution, cancellationToken).ConfigureAwait(false),
@@ -491,15 +494,27 @@ internal sealed partial class RoslynAnalysisService
         return Wrap(data, describedEdges.Count, queue.Count > 0 || edges.Count >= resultLimit, snapshot);
     }
 
-    private static Document FindDocument(Solution solution, string documentPath)
+    private static Document FindDocument(IEnumerable<Project> projects, string documentPath)
+    {
+        var matches = FindDocuments(projects, documentPath);
+        if (matches.Length > 1)
+        {
+            var contexts = string.Join(", ", matches.Select(document => document.Project.Name).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal));
+            throw new AmbiguousDocumentException($"The document is part of multiple project contexts: {contexts}. Select an exact projectName or open a single project as the workspace.");
+        }
+
+        return matches.SingleOrDefault()
+            ?? throw new FileNotFoundException("The document is not part of the selected workspace or project.", documentPath);
+    }
+
+    private static Document[] FindDocuments(IEnumerable<Project> projects, string documentPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(documentPath);
         var fullPath = Path.GetFullPath(documentPath);
-        return solution.Projects
-                   .SelectMany(project => project.Documents)
-                   .FirstOrDefault(document => document.FilePath is not null &&
-                                               Path.GetFullPath(document.FilePath).Equals(fullPath, StringComparison.OrdinalIgnoreCase))
-               ?? throw new FileNotFoundException("The document is not part of the loaded workspace.", fullPath);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return projects.SelectMany(project => project.Documents)
+            .Where(document => document.FilePath is not null && Path.GetFullPath(document.FilePath).Equals(fullPath, comparison))
+            .ToArray();
     }
 
     private static async Task<(SemanticModel Model, SyntaxNode Root, int Position)> GetSemanticPositionAsync(
@@ -527,21 +542,30 @@ internal sealed partial class RoslynAnalysisService
         return (model, root, sourceLine.Start + column - 1);
     }
 
-    private static IOperation? FindCallableOperation(SemanticModel model, SyntaxNode? node, CancellationToken cancellationToken)
+    private static (SyntaxNode Syntax, IOperation? Operation)? FindCallableOperation(SemanticModel model, SyntaxNode? node, CancellationToken cancellationToken)
     {
         foreach (var candidate in node?.AncestorsAndSelf() ?? [])
         {
             var operation = model.GetOperation(candidate, cancellationToken);
             if (operation is IInvocationOperation or IObjectCreationOperation or IPropertyReferenceOperation { Property.IsIndexer: true } or IBinaryOperation or IUnaryOperation)
             {
-                return operation;
+                return (operation.Syntax, operation);
+            }
+
+            if ((operation is null or IInvalidOperation) &&
+                (candidate is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax or ConstructorInitializerSyntax or
+                    ElementAccessExpressionSyntax or ElementBindingExpressionSyntax ||
+                 candidate is (BinaryExpressionSyntax or PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax) &&
+                    model.GetSymbolInfo(candidate, cancellationToken).CandidateSymbols.Length > 0))
+            {
+                return (candidate, operation);
             }
         }
 
         return null;
     }
 
-    private static ISymbol? GetOperationTarget(IOperation operation)
+    private static ISymbol? GetOperationTarget(IOperation? operation)
     {
         return operation switch
         {
@@ -554,7 +578,7 @@ internal sealed partial class RoslynAnalysisService
         };
     }
 
-    private static IEnumerable<IArgumentOperation> GetOperationArguments(IOperation operation)
+    private static IEnumerable<IArgumentOperation> GetOperationArguments(IOperation? operation)
     {
         return operation switch
         {

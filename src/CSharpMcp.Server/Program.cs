@@ -29,7 +29,11 @@ try
     Log.Information("CSharpMCP logging initialized at {LogDirectory}; retention {RetentionDays} days", logDirectory, ServerLogging.RetentionDays);
 
     MsBuildBootstrap.Register();
-    var builder = Host.CreateApplicationBuilder(args);
+    var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
+    {
+        Args = args,
+        ContentRootPath = AppContext.BaseDirectory
+    });
     var toolCatalogProfile = ToolCatalogProfile.FromEnvironment();
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog(Log.Logger, dispose: false);
@@ -59,6 +63,7 @@ try
                 var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                 try
                 {
+                    using var workspaceRequest = context.Services?.GetRequiredService<SolutionWorkspaceCache>().BeginRequest();
                     var result = await next(context, cancellationToken).ConfigureAwait(false);
                     if (result.IsError == true)
                     {

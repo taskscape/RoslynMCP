@@ -192,11 +192,7 @@ internal sealed partial class RoslynAnalysisService
                     ?? throw new InvalidOperationException("The selected project does not use C# parse options.");
                 var selectedDocument = string.IsNullOrWhiteSpace(documentPath)
                     ? null
-                    : FindDocument(snapshot.Solution, documentPath);
-                if (selectedDocument is not null && selectedDocument.Project.Id != project.Id)
-                {
-                    throw new ArgumentException("The selected document is not part of the selected project.", nameof(documentPath));
-                }
+                    : FindDocument([project], documentPath);
 
                 foreach (var symbolSet in symbolSets)
                 {

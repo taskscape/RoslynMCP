@@ -55,6 +55,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Installer.ps
 
 The build follows the established local Inno Setup pattern used by the other Taskscape desktop projects: it runs the authoritative repository tests, safely resets only `installer\artifacts`, publishes the server self-contained, dry-runs client discovery, locates `ISCC.exe`, compiles the setup definition, and performs an isolated install/uninstall smoke test with post-install registration disabled. Use `-SkipTests` only after the same source revision has already passed `Test-CSharpMcp.ps1`; use `-SkipInstallerSmokeTest` only when the package itself has already passed on the same artifact.
 
+Run the package smoke test in a clean Windows profile or VM. The test stops if the current user already has a CSharpMCP uninstall entry, protecting the existing installation.
+
 The generated installer is:
 
 ```text
@@ -96,6 +98,8 @@ For unattended installation:
 Add `/TASKS="alltools"` to enable both optional tool groups. `/SKIPPOSTINSTALL=1` is reserved for package verification and installs files without copying skills or changing client registrations. Unattended deployment still requires an already elevated process or an interactive UAC response when the SDK is absent; `/VERYSILENT` cannot and should not bypass Windows elevation policy.
 
 Uninstall removes only client registrations that were originally created by the installer and still point to its installed executable. Pre-existing or subsequently changed registrations are preserved. User skill copies are also retained because they may have been customized after installation.
+
+If the client remains unavailable after uninstall retries, the cleanup record stays under `%LOCALAPPDATA%\CSharpMCP\registration-cleanup`. After restoring the client CLI, run `scripts\Unregister-CSharpMcpClients.ps1 -StatePath <cleanup-record>` from a source checkout or a current installation to retry the verified removal.
 
 The packaging definition is [installer/CSharpMCP.iss](installer/CSharpMCP.iss). Client behavior is implemented and independently testable in [Register-CSharpMcpClients.ps1](scripts/Register-CSharpMcpClients.ps1), [Unregister-CSharpMcpClients.ps1](scripts/Unregister-CSharpMcpClients.ps1), [Test-InstallerAssets.ps1](scripts/Test-InstallerAssets.ps1), and [Test-InstallerPackage.ps1](scripts/Test-InstallerPackage.ps1).
 
@@ -773,7 +777,7 @@ Use `all` to enable every optional group. Hidden tools are both omitted from `to
 
 ## Cache and correctness
 
-The server caches one `MSBuildWorkspace` per workspace path, evaluated configuration, and target framework. It monitors the input directory and loaded project directories, including sibling project references. It also checks fingerprints for linked source, additional analyzer and generator inputs, analyzer configuration, standard ancestor build files, and literal MSBuild imports it can resolve. The next tool call reloads an invalidated snapshot.
+The server caches `MSBuildWorkspace` instances by workspace path, evaluated configuration, and target framework. The cache keeps up to eight entries when idle and evicts the least recently used idle entries. Requests retain the snapshots they are using through result serialization. The cache monitors known sibling project directories before loading and checks fingerprints for linked source, analyzer and generator inputs, referenced assemblies, ancestor build files, and literal MSBuild imports. The next tool call reloads an invalidated snapshot.
 
 Workspace load failures are returned separately from compiler/analyzer diagnostics. Treat any load diagnostic as evidence that the semantic model can be incomplete, usually because an SDK, workload, private feed, generated asset, or proprietary reference is unavailable.
 
@@ -781,4 +785,4 @@ Workspace load failures are returned separately from compiler/analyzer diagnosti
 
 `unused_symbol_audit` builds one semantic reference index across the loaded solution, rather than running a whole-solution reference search once per candidate. It supports types, methods, properties, fields, and events; excludes generated declarations, entry points, overrides, interface implementations, virtual/abstract contracts, MVC/Razor actions, attributed handlers, and known convention entry points; and returns explicit runtime-discovery risk flags. Its output is a removal-candidate list: public/protected APIs and runtime-only discovery still require explicit review.
 
-`rename_preview` changes only an immutable in-memory `Solution`; Codex remains responsible for normal source patches. Signature previews cascade declarations and compiler-bound call sites but deliberately insert `default(Type)` for newly required arguments, which must be reviewed. `diagnostics_delta` tokens are process-local and bounded to the most recent twenty captures. `conditional_compilation_matrix` loads separate MSBuild configurations and target frameworks before applying each bounded preprocessor-symbol variant.
+`rename_preview` changes only an immutable in-memory `Solution`. The caller applies any approved text edits and `documentMoves`, which list the original and destination file paths. Signature previews cascade declarations and compiler-bound call sites, insert review-needed `default(Type)` values for newly required arguments, and flag discarded arguments whose evaluation could affect behavior. `diagnostics_delta` tokens are process-local and bounded to the most recent twenty captures. `conditional_compilation_matrix` loads separate MSBuild configurations and target frameworks before applying each bounded preprocessor-symbol variant.

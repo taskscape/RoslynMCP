@@ -29,13 +29,15 @@ internal sealed record ImpactDataSchema(JsonElement ChangedSymbol, IReadOnlyList
 
 internal sealed record PositionDataSchema(JsonElement Document, JsonElement Syntax, JsonElement? Symbol = null, JsonElement? DeclaredSymbol = null, JsonElement? EnclosingSymbol = null);
 
-internal sealed record InvocationDataSchema(string OperationKind, string Expression, IReadOnlyList<JsonElement> Arguments, IReadOnlyList<JsonElement> Candidates, IReadOnlyList<JsonElement> Diagnostics, JsonElement? Target = null, string? ReceiverType = null);
+internal sealed record InvocationDataSchema(string Project, string OperationKind, string Expression, IReadOnlyList<JsonElement> Arguments, string CandidateReason, IReadOnlyList<JsonElement> Candidates, IReadOnlyList<JsonElement> Diagnostics, JsonElement? Target = null, string? ReceiverType = null);
 
 internal sealed record MemberSurfaceDataSchema(JsonElement Type, string Mode, string AccessibilityFilter, IReadOnlyList<JsonElement> Members);
 
 internal sealed record InheritanceDataSchema(JsonElement Root, string Direction, int MaxDepth, IReadOnlyList<JsonElement> Edges);
 
-internal sealed record RefactorPreviewDataSchema(string RefactorKind, JsonElement Symbol, int ChangedDocuments, int TotalChanges, int PageOffset, IReadOnlyList<JsonElement> Changes, IReadOnlyList<JsonElement> Documents, JsonElement Freshness, JsonElement Conflicts, bool AppliedToDisk, string? NextCursor = null, int? OmittedOversizedEdits = null);
+internal sealed record DocumentMoveSchema(string OldFile, string NewFile);
+
+internal sealed record RefactorPreviewDataSchema(string RefactorKind, JsonElement Symbol, int ChangedDocuments, int TotalChanges, int PageOffset, IReadOnlyList<JsonElement> Changes, IReadOnlyList<JsonElement> Documents, JsonElement Freshness, JsonElement Conflicts, bool AppliedToDisk, string? NextCursor = null, int? OmittedOversizedEdits = null, IReadOnlyList<DocumentMoveSchema>? DocumentMoves = null);
 
 internal sealed record DiagnosticsDeltaDataSchema(string BaselineToken, DateTimeOffset CapturedAt, JsonElement Counts, int? DiagnosticCount = null, IReadOnlyList<JsonElement>? Introduced = null, IReadOnlyList<JsonElement>? Resolved = null);
 
@@ -59,7 +61,7 @@ internal sealed record ConstructionDataSchema(JsonElement Type, IReadOnlyList<Js
 
 internal sealed record ApiCompatibilityDataSchema(IReadOnlyList<string> Projects, int CurrentApiCount, IReadOnlyList<JsonElement> Changes, JsonElement Counts, int PageOffset, string PagedSection, string CompatibilityEngine, string? BaselinePath = null, int? BaselineApiCount = null, string? NextCursor = null);
 
-internal sealed record RegionFlowDataSchema(string Document, JsonElement AnalyzedSpan, JsonElement? DataFlow = null, JsonElement? ControlFlow = null);
+internal sealed record RegionFlowDataSchema(string Document, string Project, JsonElement AnalyzedSpan, JsonElement? DataFlow = null, JsonElement? ControlFlow = null);
 
 internal sealed record ArchitectureDataSchema(IReadOnlyList<JsonElement> Rules, IReadOnlyList<JsonElement> Violations);
 

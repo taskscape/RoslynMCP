@@ -306,17 +306,18 @@ internal sealed class RoslynTools
         [Description("One-based source column.")] int column,
         [Description("Include overload or error-recovery candidate symbols.")] bool includeCandidates = true,
         [Description("Maximum candidate symbols to return, from 1 to 1000.")] int maxCandidates = 20,
+        [Description("Exact project context for a document included in multiple projects or target frameworks.")] string? projectName = null,
         CancellationToken cancellationToken = default)
     {
-        var result = await analysisService.GetSymbolAtPositionAsync(
+        return await ExecuteDocumentQueryAsync(() => analysisService.GetSymbolAtPositionAsync(
             workspacePath,
             documentPath,
             line,
             column,
             includeCandidates,
             maxCandidates,
-            cancellationToken).ConfigureAwait(false);
-        return Serialize(result);
+            projectName,
+            cancellationToken)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -330,16 +331,17 @@ internal sealed class RoslynTools
         [Description("One-based source line inside the invocation.")] int line,
         [Description("One-based source column inside the invocation.")] int column,
         [Description("Maximum failed-binding candidates to return, from 1 to 1000.")] int maxCandidates = 20,
+        [Description("Exact project context for a document included in multiple projects or target frameworks.")] string? projectName = null,
         CancellationToken cancellationToken = default)
     {
-        var result = await analysisService.GetInvocationBindingAsync(
+        return await ExecuteDocumentQueryAsync(() => analysisService.GetInvocationBindingAsync(
             workspacePath,
             documentPath,
             line,
             column,
             maxCandidates,
-            cancellationToken).ConfigureAwait(false);
-        return Serialize(result);
+            projectName,
+            cancellationToken)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -739,9 +741,10 @@ internal sealed class RoslynTools
         [Description("One-based end line.")] int endLine,
         [Description("One-based end column.")] int endColumn,
         [Description("data, control, or both.")] string kind = "both",
+        [Description("Exact project context for a document included in multiple projects or target frameworks.")] string? projectName = null,
         CancellationToken cancellationToken = default)
     {
-        return Serialize(await analysisService.GetRegionFlowAsync(
+        return await ExecuteDocumentQueryAsync(() => analysisService.GetRegionFlowAsync(
             workspacePath,
             documentPath,
             startLine,
@@ -749,7 +752,8 @@ internal sealed class RoslynTools
             endLine,
             endColumn,
             kind,
-            cancellationToken).ConfigureAwait(false));
+            projectName,
+            cancellationToken)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -852,6 +856,18 @@ internal sealed class RoslynTools
         [Description("Absolute trusted solution, project, or repository-directory path to revoke.")] string workspacePath)
     {
         return Serialize(trustStore.Revoke(workspacePath));
+    }
+
+    private static async Task<McpToolResponse> ExecuteDocumentQueryAsync(Func<Task<object>> query)
+    {
+        try
+        {
+            return Serialize(await query().ConfigureAwait(false));
+        }
+        catch (AmbiguousDocumentException exception)
+        {
+            throw new McpException(exception.Message, exception);
+        }
     }
 
     private static McpToolResponse Serialize(object value)

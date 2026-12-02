@@ -1355,19 +1355,13 @@ internal sealed partial class RoslynAnalysisService
                 continue;
             }
 
-            foreach (var invocation in node.DescendantNodes().OfType<InvocationExpressionSyntax>())
+            var callableNodes = node.DescendantNodes(descendIntoChildren: child =>
+                    child == node || child is not (LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax))
+                .Where(child => child is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax or ConstructorInitializerSyntax);
+            foreach (var callable in callableNodes)
             {
-                var called = semanticModel.GetSymbolInfo(invocation, cancellationToken).Symbol;
+                var called = semanticModel.GetSymbolInfo(callable, cancellationToken).Symbol;
                 if (called is IMethodSymbol method)
-                {
-                    results.Add(method.OriginalDefinition);
-                }
-            }
-
-            foreach (var creation in node.DescendantNodes().OfType<ObjectCreationExpressionSyntax>())
-            {
-                var constructor = semanticModel.GetSymbolInfo(creation, cancellationToken).Symbol;
-                if (constructor is IMethodSymbol method)
                 {
                     results.Add(method.OriginalDefinition);
                 }

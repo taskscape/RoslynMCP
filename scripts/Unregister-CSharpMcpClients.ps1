@@ -1,7 +1,11 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [Parameter(Mandatory)]
-    [string] $StatePath
+    [string] $StatePath,
+
+    [string] $RecoveryPath,
+
+    [switch] $RemoveInstallerState
 )
 
 Set-StrictMode -Version Latest
@@ -16,45 +20,105 @@ if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf))
 
 $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
 $serverPath = [System.IO.Path]::GetFullPath([string] $state.ServerPath)
+$unregistrationCmdlet = $PSCmdlet
 
-foreach ($registration in @($state.Registrations))
+if ([string]::IsNullOrWhiteSpace($RecoveryPath))
 {
-    if ($registration.Client -notin @('Codex', 'Claude') -or
-        (-not [bool] $registration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $registration)))
-    {
-        continue
-    }
+    $RecoveryPath = Get-RegistrationRecoveryPath -ServerPath $serverPath
+}
+$RecoveryPath = [System.IO.Path]::GetFullPath($RecoveryPath)
+$resolvedStatePath = [System.IO.Path]::GetFullPath($StatePath)
 
-    $commandName = if ($registration.Client -eq 'Codex') { 'codex' } else { 'claude' }
+function Remove-OwnedRegistration
+{
+    param([string] $Client)
+
+    $commandName = if ($Client -eq 'Codex') { 'codex' } else { 'claude' }
     $command = Find-ClientCommand -Name $commandName
     if ($null -eq $command)
     {
-        Write-Host "$($registration.Client): client command is unavailable; registration was preserved."
-        continue
+        return "$commandName is unavailable on PATH."
     }
 
-    $lookup = Invoke-ClientCommand -Command $command -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
-    if ($lookup.ExitCode -ne 0 -or
-        -not (Test-InstalledServerRegistration -Output $lookup.Output -ServerPath $serverPath -Client $registration.Client))
+    for ($attempt = 1; $attempt -le 3; $attempt++)
     {
-        Write-Host "$($registration.Client): the installed server could not be verified in user scope. The registration was preserved."
-        continue
-    }
-
-    if ($PSCmdlet.ShouldProcess($registration.Client, 'Remove installer-owned csharp_roslyn registration'))
-    {
-        $arguments = @('mcp', 'remove', 'csharp_roslyn')
-        if ($registration.Client -eq 'Claude') { $arguments += @('--scope', 'user') }
-        $removal = Invoke-ClientCommand -Command $command -Arguments $arguments -UseUserScope
-        if ($removal.ExitCode -eq 0)
+        $lookup = Invoke-ClientCommand -Command $command -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
+        if (Test-ClientRegistrationAbsent -Result $lookup) { return }
+        if ($lookup.ExitCode -ne 0)
         {
-            Write-Host "$($registration.Client): removed installer-owned csharp_roslyn registration."
+            $failure = "Lookup exited with code $($lookup.ExitCode): $($lookup.Output -join ' ')"
+        }
+        elseif (-not (Test-InstalledServerRegistration -Output $lookup.Output -ServerPath $serverPath -Client $Client))
+        {
+            Write-Host "${Client}: preserved the current registration because it does not match the installed server in user scope."
+            return
+        }
+        elseif (-not $unregistrationCmdlet.ShouldProcess($Client, 'Remove installer-owned csharp_roslyn registration'))
+        {
+            return
         }
         else
         {
-            Write-Warning "$($registration.Client): registration removal failed with exit code $($removal.ExitCode): $($removal.Output -join ' ')"
+            $arguments = @('mcp', 'remove', 'csharp_roslyn')
+            if ($Client -eq 'Claude') { $arguments += @('--scope', 'user') }
+            $removal = Invoke-ClientCommand -Command $command -Arguments $arguments -UseUserScope
+            if ($removal.ExitCode -eq 0)
+            {
+                Write-Host "${Client}: removed installer-owned csharp_roslyn registration."
+                return
+            }
+            $failure = "Removal exited with code $($removal.ExitCode): $($removal.Output -join ' ')"
+        }
+
+        if ($attempt -lt 3) { Start-Sleep -Milliseconds (200 * $attempt) }
+    }
+    return $failure
+}
+
+$unresolved = @(
+    foreach ($registration in @($state.Registrations))
+    {
+        if ($registration.Client -notin @('Codex', 'Claude') -or
+            (-not [bool] $registration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $registration)))
+        {
+            continue
+        }
+
+        $failure = Remove-OwnedRegistration -Client $registration.Client
+        if ($failure)
+        {
+            [pscustomobject]@{
+                Client = $registration.Client
+                Status = 'cleanup-pending'
+                InstalledByInstaller = [bool] $registration.InstalledByInstaller
+                AwaitingVerification = Test-PendingClientRegistration -Registration $registration
+                Details = $failure
+            }
         }
     }
+)
+
+if ($unresolved.Count -gt 0)
+{
+    if ($PSCmdlet.ShouldProcess($RecoveryPath, 'Retain unresolved client cleanup state'))
+    {
+        Write-RegistrationJson -Path $RecoveryPath -State ([pscustomobject]@{
+            ServerPath = $serverPath
+            AttemptedAt = [DateTimeOffset]::Now
+            Registrations = $unresolved
+        })
+        if ($RemoveInstallerState -and $resolvedStatePath -ine $RecoveryPath)
+        {
+            [System.IO.File]::Delete($resolvedStatePath)
+        }
+        Write-Warning "Client cleanup remains pending. After restoring the client CLI, run Unregister-CSharpMcpClients.ps1 from a source checkout or current installation with -StatePath '$RecoveryPath'."
+        exit 1
+    }
+}
+elseif (($RemoveInstallerState -or $resolvedStatePath -ieq $RecoveryPath) -and
+    $PSCmdlet.ShouldProcess($resolvedStatePath, 'Remove completed client cleanup state'))
+{
+    [System.IO.File]::Delete($resolvedStatePath)
 }
 
 # Installed skills are intentionally retained because users may have modified or referenced them after installation.

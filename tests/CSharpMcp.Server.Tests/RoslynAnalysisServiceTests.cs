@@ -440,6 +440,7 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
             column,
             includeCandidates: true,
             maxCandidates: 10,
+            projectName: null,
             CancellationToken.None);
         var invocationResult = await analysisService.GetInvocationBindingAsync(
             GetProjectPath(),
@@ -447,6 +448,7 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
             line,
             column + 2,
             maxCandidates: 10,
+            projectName: null,
             CancellationToken.None);
 
         var symbolJson = JsonSerializer.Serialize(symbolResult);
@@ -915,6 +917,7 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
             end.Line,
             end.Column + "return selected;".Length,
             "both",
+            projectName: null,
             CancellationToken.None);
         var stack = await analysisService.ResolveStackTraceAsync(
             GetProjectPath(),

@@ -137,6 +137,30 @@ $temporaryBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
 New-Item -ItemType Directory -Path $temporaryRoot | Out-Null
 try
 {
+    $appId = [regex]::Match($installerDefinition, '(?m)^AppId=\{(\{[0-9A-Fa-f-]+\})\s*$').Groups[1].Value
+    if (-not $appId) { throw 'Could not resolve the Inno Setup AppId for the smoke test fixture.' }
+    $uninstallKeyFixture = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${appId}_is1"
+    $installerFixture = Join-Path $temporaryRoot 'not-a-real-installer.exe'
+    Set-Content -LiteralPath $installerFixture -Value 'The smoke guard must reject before running this file.'
+    & {
+        function Test-Path
+        {
+            param([string] $LiteralPath, [string] $PathType)
+            if ($LiteralPath -ieq $uninstallKeyFixture) { return $true }
+            Microsoft.PowerShell.Management\Test-Path @PSBoundParameters
+        }
+        function Start-Process { throw 'Smoke testing attempted to launch Setup with an existing product uninstall key.' }
+        try
+        {
+            & (Join-Path $repositoryRoot 'scripts\Test-InstallerPackage.ps1') -InstallerPath $installerFixture
+            throw 'The package smoke test did not reject an existing installation.'
+        }
+        catch
+        {
+            if ($_.Exception.Message -notlike '*already installed for this Windows user*') { throw }
+        }
+    }
+
     $skillsProfile = Join-Path $temporaryRoot 'skills-profile'
     $sourceSkillNames = @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot '.agents\skills') -Directory | Sort-Object Name | Select-Object -ExpandProperty Name)
     $preservedCodexSkill = $sourceSkillNames[0]
@@ -200,6 +224,8 @@ try
 if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="error" goto lookup_error
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
+  if "%FAKE_MCP_EXISTING%"=="uninstall-retry" goto transient_lookup
+  if "%FAKE_MCP_EXISTING%"=="hang" goto hang
   if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
   if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
   if "%FAKE_MCP_EXISTING%"=="1" goto recovered
@@ -212,11 +238,18 @@ if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
 )
 echo CODEX %*>>"%FAKE_MCP_LOG%"
 if /I "%2"=="remove" (
+  if "%FAKE_MCP_EXISTING%"=="uninstall-retry" if not exist "%FAKE_MCP_LOG%.remove-retry" goto transient_removal
   del "%FAKE_MCP_LOG%.codex-added" 2>nul
   exit /b 0
 )
+if "%FAKE_MCP_EXISTING%"=="commit-with-error" if not exist "%FAKE_MCP_LOG%.state.json" exit /b 5
 echo added>"%FAKE_MCP_LOG%.codex-added"
+if "%FAKE_MCP_EXISTING%"=="commit-with-error" exit /b 6
 exit /b 0
+:transient_removal
+echo retry>"%FAKE_MCP_LOG%.remove-retry"
+echo Temporary configuration lock 1>&2
+exit /b 2
 :wrapper_argument
 echo Command: wrapper.cmd
 echo Args: "%FAKE_MCP_SERVER%"
@@ -237,6 +270,9 @@ exit /b 2
 if exist "%FAKE_MCP_LOG%.codex-retry" goto recovered
 echo retry>"%FAKE_MCP_LOG%.codex-retry"
 goto lookup_error
+:hang
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FAKE_MCP_LOG%.wait.ps1"
+exit /b 0
 :recovered
 echo Command: %FAKE_MCP_SERVER%
 exit /b 0
@@ -489,6 +525,113 @@ exit /b 0
             'CODEX mcp remove csharp_roslyn' -notin $pendingCommands)
         {
             throw 'Repair must verify a pending successful add without duplicating it and allow its uninstall.'
+        }
+
+        $blockedParent = Join-Path $temporaryRoot 'blocked-state-parent'
+        Set-Content -LiteralPath $blockedParent -Value 'The state repository cannot be opened here.'
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'blocked-add.log'
+        $stateWriteFailed = $false
+        try
+        {
+            & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath (Join-Path $blockedParent 'state.json')
+        }
+        catch { $stateWriteFailed = $true }
+        if (-not $stateWriteFailed -or (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'The client must remain unchanged when pending registration state cannot be persisted.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'uncertain-add.log'
+        $env:FAKE_MCP_EXISTING = 'commit-with-error'
+        $uncertainAddStatePath = "$env:FAKE_MCP_LOG.state.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $uncertainAddStatePath
+        $committedState = Get-Content -LiteralPath $uncertainAddStatePath -Raw | ConvertFrom-Json
+        if (-not $committedState.Registrations[0].InstalledByInstaller -or $committedState.Diagnostics.ExitCode -notcontains 6)
+        {
+            throw 'A client add that committed and returned an error must preserve verified ownership and its exit diagnostic.'
+        }
+
+        $env:FAKE_MCP_EXISTING = 'error'
+        $cleanupPath = Join-Path $temporaryRoot 'after-uninstall-recovery.json'
+        $blockedRecoveryPath = Join-Path $blockedParent 'recovery.json'
+        $recoveryWriteFailed = $false
+        try
+        {
+            & $unregisterClients -StatePath $uncertainAddStatePath -RecoveryPath $blockedRecoveryPath -RemoveInstallerState
+        }
+        catch { $recoveryWriteFailed = $true }
+        if (-not $recoveryWriteFailed -or -not (Test-Path -LiteralPath $uncertainAddStatePath -PathType Leaf))
+        {
+            throw 'Uninstall must preserve the main ownership record if it cannot write unresolved cleanup state.'
+        }
+
+        & $unregisterClients -StatePath $uncertainAddStatePath -RecoveryPath $cleanupPath -RemoveInstallerState
+        if ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $cleanupPath -PathType Leaf) -or
+            (Test-Path -LiteralPath $uncertainAddStatePath) -or -not (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'Uninstall must retain unresolved ownership in a retryable record when discovery fails.'
+        }
+        $cleanupState = Get-Content -LiteralPath $cleanupPath -Raw | ConvertFrom-Json
+        if ($cleanupState.Registrations[0].Status -ne 'cleanup-pending' -or -not $cleanupState.Registrations[0].InstalledByInstaller)
+        {
+            throw 'The pending cleanup record must retain installer ownership and the failure status.'
+        }
+        $env:FAKE_MCP_EXISTING = 'uninstall-retry'
+        & $unregisterClients -StatePath $cleanupPath -RecoveryPath $cleanupPath
+        $removalAttempts = @(Get-Content -LiteralPath $env:FAKE_MCP_LOG | Where-Object { $_ -like '* mcp remove csharp_roslyn*' })
+        if ($LASTEXITCODE -ne 0 -or $removalAttempts.Count -ne 2 -or (Test-Path -LiteralPath $cleanupPath) -or
+            (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'Cleanup retry must recover from both a transient lookup and removal failure and remove its now-completed record.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'reinstall.log'
+        $env:FAKE_MCP_EXISTING = '0'
+        $beforeReinstallStatePath = "$env:FAKE_MCP_LOG.state.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $beforeReinstallStatePath
+        $env:FAKE_MCP_EXISTING = 'error'
+        & $unregisterClients -StatePath $beforeReinstallStatePath -RecoveryPath $cleanupPath
+        if ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $cleanupPath -PathType Leaf))
+        {
+            throw 'The reinstall fixture could not create a pending uninstall recovery record.'
+        }
+        [System.IO.File]::Delete($beforeReinstallStatePath)
+
+        $env:FAKE_MCP_EXISTING = '0'
+        $reinstalledStatePath = "$env:FAKE_MCP_LOG.reinstalled.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $reinstalledStatePath -RecoveryPath $cleanupPath
+        $reinstalledState = Get-Content -LiteralPath $reinstalledStatePath -Raw | ConvertFrom-Json
+        $addAttempts = @(Get-Content -LiteralPath $env:FAKE_MCP_LOG | Where-Object { $_ -like '* mcp add csharp_roslyn*' })
+        if ($reinstalledState.Registrations[0].Status -ne 'already-configured' -or
+            -not $reinstalledState.Registrations[0].InstalledByInstaller -or
+            $addAttempts.Count -ne 1 -or (Test-Path -LiteralPath $cleanupPath))
+        {
+            throw 'A same-path reinstall must adopt verified ownership from a prior uninstall without adding a duplicate registration.'
+        }
+        & $unregisterClients -StatePath $reinstalledStatePath -RecoveryPath $cleanupPath
+        if (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added")
+        {
+            throw 'Uninstall must be able to remove the registration a same-path reinstall adopted.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'hanging-client.log'
+        $env:FAKE_MCP_EXISTING = 'hang'
+        @'
+[System.IO.File]::WriteAllText("$env:FAKE_MCP_LOG.childpid", [string] $PID)
+Start-Sleep -Seconds 30
+'@ | Set-Content -LiteralPath "$env:FAKE_MCP_LOG.wait.ps1" -Encoding ASCII
+        . (Join-Path $PSScriptRoot 'CSharpMcpClientRegistration.ps1')
+        $fakeClient = Find-ClientCommand -Name 'codex'
+        $timeout = Invoke-ClientCommand -Command $fakeClient -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope -TimeoutMilliseconds 8000
+        $childIdPath = "$env:FAKE_MCP_LOG.childpid"
+        if (-not $timeout.TimedOut -or $timeout.ExitCode -eq 0 -or -not (Test-Path -LiteralPath $childIdPath -PathType Leaf))
+        {
+            throw 'A real hanging descendant process must return a timeout from the wrapper.'
+        }
+        $childId = [int] (Get-Content -LiteralPath $childIdPath -Raw)
+        if (Get-Process -Id $childId -ErrorAction SilentlyContinue)
+        {
+            throw 'The client process tree was still running after the wrapper reported a timeout.'
         }
     }
     finally

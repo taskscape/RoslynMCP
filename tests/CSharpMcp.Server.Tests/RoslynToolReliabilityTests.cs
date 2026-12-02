@@ -270,6 +270,289 @@ public sealed class RoslynToolReliabilityTests : IDisposable
         Assert.False(result.GetProperty("truncated").GetBoolean());
     }
 
+    [Fact]
+    public async Task LinkedDocumentBindingAndMatrixUseTheRequestedProject()
+    {
+        foreach (var name in new[] { "One", "Two" })
+        {
+            Write($"{name}/{name}.csproj", $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <DefineConstants>{{name.ToUpperInvariant()}}</DefineConstants>
+                  </PropertyGroup>
+                  <ItemGroup><Compile Include="../Shared.cs" Link="Shared.cs" /></ItemGroup>
+                </Project>
+                """);
+        }
+
+        var solution = Write("Fixture.slnx", """
+            <Solution><Project Path="One/One.csproj" /><Project Path="Two/Two.csproj" /></Solution>
+            """);
+        var source = Write("Shared.cs", """
+            #if ONE
+            using Selected = System.Text.StringBuilder;
+            #else
+            using Selected = System.IO.MemoryStream;
+            #endif
+            public static class Shared
+            {
+                public static object Create() => new Selected();
+            }
+            """);
+        var (line, column) = FindPosition(source, "Selected();");
+
+        var ambiguous = await Assert.ThrowsAsync<AmbiguousDocumentException>(() => analysis.GetInvocationBindingAsync(
+            solution, source, line, column, 10, null, CancellationToken.None));
+        Assert.Contains("One, Two", ambiguous.Message, StringComparison.Ordinal);
+
+        foreach (var (name, expectedTarget) in new[]
+        {
+            ("One", "M:System.Text.StringBuilder.#ctor"),
+            ("Two", "M:System.IO.MemoryStream.#ctor")
+        })
+        {
+            var invocation = Serialize(await analysis.GetInvocationBindingAsync(
+                solution, source, line, column, 10, name, CancellationToken.None)).GetProperty("data");
+            Assert.Equal(name, invocation.GetProperty("project").GetString());
+            Assert.Equal(expectedTarget, invocation.GetProperty("target").GetProperty("id").GetString());
+
+            var matrix = Serialize(await analysis.GetConditionalCompilationMatrixAsync(
+                solution, name, [name.ToUpperInvariant()], null, null, source, 10, CancellationToken.None));
+            var variant = Assert.Single(matrix.GetProperty("data").GetProperty("variants").EnumerateArray());
+            Assert.Equal(source, Assert.Single(variant.GetProperty("documents").EnumerateArray()).GetProperty("filePath").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData("null!", "CS0121")]
+    [InlineData("42", "CS1503")]
+    public async Task FailedNestedCallReturnsItsOwnOverloadCandidates(string argument, string diagnosticId)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var call = $"M({argument})";
+        var source = Write("Subject.cs", $$"""
+            namespace Fixture;
+            public interface IA { }
+            public interface IB { }
+            public static class Subject
+            {
+                static object M(IA value) => value;
+                static object M(IB value) => value;
+                static void Outer(object value) { }
+                public static void Call() => Outer({{call}});
+            }
+            """);
+        var (line, column) = FindPosition(source, call);
+
+        var result = Serialize(await analysis.GetInvocationBindingAsync(project, source, line, column, 10, null, CancellationToken.None));
+        var data = result.GetProperty("data");
+        Assert.Equal(call, data.GetProperty("expression").GetString());
+        Assert.Equal(JsonValueKind.Null, data.GetProperty("target").ValueKind);
+        Assert.Equal("OverloadResolutionFailure", data.GetProperty("candidateReason").GetString());
+        Assert.Equal(new[] { "M:Fixture.Subject.M(Fixture.IA)", "M:Fixture.Subject.M(Fixture.IB)" },
+            data.GetProperty("candidates").EnumerateArray().Select(candidate => candidate.GetProperty("id").GetString()).Order());
+        Assert.Contains(data.GetProperty("diagnostics").EnumerateArray(), diagnostic => diagnostic.GetProperty("id").GetString() == diagnosticId);
+    }
+
+    [Fact]
+    public async Task UnusedSymbolAuditCountsCompilerBoundDeconstruction()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Fixture;
+            public class Pair { public void Deconstruct(out int a, out int b) => (a, b) = (1, 2); }
+            public class LoopPair { public void Deconstruct(out int a, out int b) => (a, b) = (1, 2); }
+            public class PatternPair { public void Deconstruct(out int a, out int b) => (a, b) = (1, 2); }
+            public class UnusedPair { public void Deconstruct(out int a, out int b) => (a, b) = (1, 2); }
+            public class Subject
+            {
+                public static int Example(PatternPair value)
+                {
+                    var (a, b) = new Pair();
+                    foreach (var (c, d) in new[] { new LoopPair() }) { a += c + d; }
+                    return value is (1, 2) ? a + b : 0;
+                }
+            }
+            """);
+
+        var result = Serialize(await analysis.AuditUnusedSymbolsAsync(project, null, false, "Method", 50, 50, 1, CancellationToken.None));
+        var unused = result.GetProperty("data").GetProperty("candidates").EnumerateArray()
+            .Select(candidate => candidate.GetProperty("symbol").GetProperty("id").GetString()!)
+            .Where(id => id.Contains("Deconstruct", StringComparison.Ordinal));
+        Assert.Equal("M:Fixture.UnusedPair.Deconstruct(System.Int32@,System.Int32@)", Assert.Single(unused));
+    }
+
+    [Fact]
+    public async Task CallHierarchyKeepsNestedCallsInTheirOwnBodies()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Fixture;
+            public class Subject
+            {
+                public void Parent()
+                {
+                    void Unused() => UnusedChild();
+                    System.Action deferred = () => LambdaChild();
+                    void Local() => Child();
+                    Local();
+                }
+                void Child() { }
+                void UnusedChild() { }
+                void LambdaChild() { }
+            }
+            """);
+
+        var result = Serialize(await analysis.GetCallHierarchyAsync(project, "M:Fixture.Subject.Parent", null, "callees", 2, 10, CancellationToken.None));
+        var edges = result.GetProperty("data").GetProperty("edges").EnumerateArray().ToArray();
+        Assert.Equal(2, edges.Length);
+        Assert.Equal("M:Fixture.Subject.Parent", edges[0].GetProperty("from").GetProperty("id").GetString());
+        var local = edges[0].GetProperty("to");
+        Assert.Contains("Local", local.GetProperty("display").GetString(), StringComparison.Ordinal);
+        Assert.Equal(local.GetProperty("id").GetString(), edges[1].GetProperty("from").GetProperty("id").GetString());
+        Assert.Equal("M:Fixture.Subject.Child", edges[1].GetProperty("to").GetProperty("id").GetString());
+    }
+
+    [Theory]
+    [InlineData("scoped", 1, false)]
+    [InlineData("singleton", 0, false)]
+    [InlineData(null, 1, true)]
+    public async Task DependencyInjectionLimitsOnlyMatchingRegistrations(string? lifetime, int count, bool truncated)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Fixture;
+            public class Target { }
+            public class Other { }
+            public class Services
+            {
+                void AddSingleton<T>() { }
+                void AddScoped<T>() { }
+                void AddTransient<T>() { }
+                public void Configure()
+                {
+                    AddSingleton<Other>();
+                    AddSingleton<Other>();
+                    AddScoped<Target>();
+                    AddTransient<Target>();
+                }
+            }
+            """);
+
+        var result = Serialize(await analysis.GetDependencyInjectionMapAsync(project, null, "T:Fixture.Target", lifetime, 1, CancellationToken.None));
+        Assert.Equal(count, result.GetProperty("data").GetProperty("registrations").GetArrayLength());
+        Assert.Equal(truncated, result.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public async Task ConstructionOptionsIncludeImplicitConstructorsAndBoundFactoriesAcrossDocuments()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", "namespace Fixture; public class Subject { } public struct Value { }");
+        Write("Factory1.cs", "namespace Fixture; public static class Factory1 { public static Subject Create() => new(); }");
+        Write("Factory2.cs", "namespace Fixture; public static class Factory2 { public static Subject Create() => new(); }");
+
+        foreach (var (type, factoryCount, truncated) in new[] { ("Subject", 1, true), ("Value", 0, false) })
+        {
+            var result = Serialize(await analysis.GetConstructionOptionsAsync(project, $"T:Fixture.{type}", null, null, 1, CancellationToken.None));
+            var data = result.GetProperty("data");
+            var constructor = Assert.Single(data.GetProperty("constructors").EnumerateArray());
+            Assert.True(constructor.GetProperty("isImplicitlyDeclared").GetBoolean());
+            Assert.True(constructor.GetProperty("accessibleFromProject").GetBoolean());
+            Assert.Empty(constructor.GetProperty("parameters").EnumerateArray());
+            Assert.Equal(factoryCount, data.GetProperty("factories").GetArrayLength());
+            Assert.Equal(truncated, result.GetProperty("truncated").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task ApiSurfaceComparesReturnTypesWithinEachAssemblyAndReadsLegacyBaselines()
+    {
+        const string solutionXml = """
+            <Solution><Project Path="One/One.csproj" /><Project Path="Two/Two.csproj" /></Solution>
+            """;
+        const string original = "namespace Fixture; public class Subject { public int Value() => 3; }";
+        const string changed = "namespace Fixture; public class Subject { public string Value() => \"three\"; }";
+        foreach (var folder in new[] { "Original", "Changed" })
+        {
+            foreach (var project in new[] { "One", "Two" })
+            {
+                Write($"{folder}/{project}/{project}.csproj", ProjectXml);
+                Write($"{folder}/{project}/Subject.cs", folder == "Changed" && project == "Two" ? changed : original);
+            }
+        }
+
+        var originalSolution = Write("Original/Fixture.slnx", solutionXml);
+        var changedSolution = Write("Changed/Fixture.slnx", solutionXml);
+        var baselineData = Serialize(await analysis.GetApiCompatibilityAsync(originalSolution, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data").GetProperty("currentSurface");
+        var matchingApis = baselineData.EnumerateArray().Where(api => api.GetProperty("id").GetString() == "M:Fixture.Subject.Value");
+        Assert.Equal(new[] { "One", "Two" }, matchingApis.Select(api => api.GetProperty("assemblyName").GetString()));
+
+        var legacyItems = JsonSerializer.Deserialize<Dictionary<string, JsonElement>[]>(baselineData.GetRawText(), JsonOptions)!;
+        foreach (var item in legacyItems)
+        {
+            item.Remove("assemblyName");
+            item.Remove("memberContract");
+        }
+
+        var baseline = Write("baseline.json", baselineData.GetRawText());
+        var legacyBaseline = Write("legacy-baseline.json", JsonSerializer.Serialize(legacyItems, JsonOptions));
+        foreach (var path in new[] { baseline, legacyBaseline })
+        {
+            var unchanged = Serialize(await analysis.GetApiCompatibilityAsync(originalSolution, null, path, false, null, 50, CancellationToken.None));
+            Assert.Empty(unchanged.GetProperty("data").GetProperty("changes").EnumerateArray());
+
+            var result = Serialize(await analysis.GetApiCompatibilityAsync(changedSolution, null, path, false, null, 50, CancellationToken.None));
+            var change = Assert.Single(result.GetProperty("data").GetProperty("changes").EnumerateArray());
+            Assert.Equal("Breaking", change.GetProperty("severity").GetString());
+            Assert.Equal("contract-changed", change.GetProperty("change").GetString());
+            Assert.Equal("M:Fixture.Subject.Value", change.GetProperty("current").GetProperty("id").GetString());
+            Assert.Equal("Two", change.GetProperty("current").GetProperty("assemblyName").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task StackFramesResolveGetterSetterAndExpressionBodiedGetter()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var source = Write("Subject.cs", """
+            namespace Fixture;
+            public class Subject
+            {
+                public int Value
+                {
+                    get => throw new System.InvalidOperationException();
+                    set => throw new System.InvalidOperationException();
+                }
+                public int Other => throw new System.InvalidOperationException();
+            }
+            """);
+        var getterLine = FindPosition(source, "get =>").Line;
+        var setterLine = FindPosition(source, "set =>").Line;
+        var otherLine = FindPosition(source, "Other =>").Line;
+        var trace = $"""
+            at Fixture.Subject.get_Value() in {source}:line {getterLine}
+            at Fixture.Subject.set_Value(Int32 value) in {source}:line {setterLine}
+            at Fixture.Subject.get_Other() in {source}:line {otherLine}
+            """;
+
+        var result = Serialize(await analysis.ResolveStackTraceAsync(project, trace, 3, CancellationToken.None));
+        var frames = result.GetProperty("data").GetProperty("frames").EnumerateArray().ToArray();
+        Assert.Equal(3, frames.Length);
+        Assert.All(frames, frame => Assert.Equal("resolved", frame.GetProperty("status").GetString()));
+        Assert.Equal(new[] { getterLine, setterLine, otherLine }, frames.Select(frame =>
+            frame.GetProperty("symbol").GetProperty("declarations")[0].GetProperty("line").GetInt32()));
+    }
+
+    private static (int Line, int Column) FindPosition(string path, string marker)
+    {
+        var lines = File.ReadAllLines(path);
+        var line = Array.FindIndex(lines, text => text.Contains(marker, StringComparison.Ordinal));
+        return (line + 1, lines[line].IndexOf(marker, StringComparison.Ordinal) + 1);
+    }
+
     private string Write(string relativePath, string text)
     {
         var path = Path.GetFullPath(relativePath, root);

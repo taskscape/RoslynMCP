@@ -105,6 +105,7 @@ internal sealed partial class RoslynAnalysisService
             .SelectMany(change => change.GetChangedDocuments())
             .Distinct()
             .ToArray();
+        var documentMoves = GetDocumentMoves(snapshot.Solution, changedSolution, changedDocumentIds);
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changedDocumentIds, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
         var affectedProjectIds = changedDocumentIds.Select(id => id.ProjectId).ToHashSet();
@@ -184,6 +185,7 @@ internal sealed partial class RoslynAnalysisService
                 : null,
             changes = page.Changes,
             documents = page.Documents,
+            documentMoves,
             omittedOversizedEdits = page.OmittedOversizedEdits,
             freshness = new
             {
@@ -279,6 +281,10 @@ internal sealed partial class RoslynAnalysisService
             .Append(method)
             .Distinct<IMethodSymbol>(SymbolEqualityComparer.Default)
             .ToArray();
+        var retainedParameters = newParameterList.Parameters
+            .Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword))
+            .Select(parameter => parameter.Identifier.ValueText)
+            .ToHashSet(StringComparer.Ordinal);
         var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureCallSite?>>();
 
         foreach (var relatedMethod in relatedMethods)
@@ -303,6 +309,7 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var manualReferences = new HashSet<(DocumentId Document, TextSpan Span)>();
+        var removedArguments = new HashSet<(DocumentId Document, TextSpan Span)>();
         var duplicateEditsRemoved = 0;
         foreach (var relatedMethod in changesByDocument.Count == 0 ? [] : relatedMethods)
         {
@@ -320,7 +327,7 @@ internal sealed partial class RoslynAnalysisService
                 var node = root?.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
                 var span = reference.Location.SourceSpan;
                 if (node is null || model is null ||
-                    FindSignatureCallSite(node, span, model, relatedMethods, cancellationToken) is not { } callSite)
+                    FindSignatureCallSite(node, span, model, relatedMethods, retainedParameters, cancellationToken) is not { } callSite)
                 {
                     if (node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().Any(invocation =>
                             model?.GetOperation(invocation, cancellationToken) is INameOfOperation) != true)
@@ -329,6 +336,11 @@ internal sealed partial class RoslynAnalysisService
                     }
 
                     continue;
+                }
+
+                foreach (var removedArgument in callSite.RemovedArgumentsRequiringReview)
+                {
+                    removedArguments.Add((reference.Document.Id, removedArgument));
                 }
 
                 if (!AddSignatureChange(changesByDocument, reference.Document.Id, callSite.Span, callSite))
@@ -376,7 +388,7 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var manualReviewLocations = new List<SourcePosition>();
-        foreach (var (documentId, span) in manualReferences.Take(MaximumManualSignatureReferences))
+        foreach (var (documentId, span) in removedArguments.Concat(manualReferences).Take(MaximumManualSignatureReferences))
         {
             var document = snapshot.Solution.GetDocument(documentId)!;
             var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
@@ -413,8 +425,9 @@ internal sealed partial class RoslynAnalysisService
             {
                 introducedDiagnostics = introduced,
                 manualReviewLocations,
-                manualReviewCount = manualReferences.Count,
-                hasPotentialConflict = manualReferences.Count > 0 ||
+                manualReviewCount = removedArguments.Count + manualReferences.Count,
+                removedArgumentReviewCount = removedArguments.Count,
+                hasPotentialConflict = removedArguments.Count > 0 || manualReferences.Count > 0 ||
                     introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
             duplicateEditsRemoved,
@@ -455,6 +468,7 @@ internal sealed partial class RoslynAnalysisService
         TextSpan referenceSpan,
         SemanticModel model,
         IReadOnlyList<IMethodSymbol> relatedMethods,
+        IReadOnlySet<string> retainedParameters,
         CancellationToken cancellationToken)
     {
         var call = node.AncestorsAndSelf().FirstOrDefault(candidate =>
@@ -490,23 +504,37 @@ internal sealed partial class RoslynAnalysisService
         var expandedParameter = boundArguments.FirstOrDefault(argument =>
             argument.ArgumentKind is ArgumentKind.ParamArray or ArgumentKind.ParamCollection)?.Parameter;
         var bindings = new List<SignatureArgumentBinding>(argumentList.Arguments.Count);
+        var removedArguments = new List<TextSpan>();
         foreach (var argument in argumentList.Arguments)
         {
-            if (explicitArguments.TryGetValue(argument.Span, out var binding) && binding.Parameter is { } parameter)
+            SignatureArgumentBinding binding;
+            IOperation? value;
+            if (explicitArguments.TryGetValue(argument.Span, out var boundArgument) && boundArgument.Parameter is { } parameter)
             {
-                bindings.Add(new SignatureArgumentBinding(parameter, IsExpanded: false));
-                continue;
+                binding = new SignatureArgumentBinding(parameter, IsExpanded: false);
+                value = boundArgument.Value;
             }
-
-            if (expandedParameter is null || argument.NameColon is not null)
+            else if (expandedParameter is not null && argument.NameColon is null)
+            {
+                binding = new SignatureArgumentBinding(expandedParameter, IsExpanded: true);
+                value = model.GetOperation(argument.Expression, cancellationToken);
+            }
+            else
             {
                 return null;
             }
 
-            bindings.Add(new SignatureArgumentBinding(expandedParameter, IsExpanded: true));
+            bindings.Add(binding);
+            // Only compile-time constants with no custom conversion can be dropped without review.
+            if (!retainedParameters.Contains(binding.Parameter.Name) &&
+                (argument.RefKindKeyword.RawKind != 0 || value?.ConstantValue.HasValue != true ||
+                 model.GetConversion(argument.Expression, cancellationToken).IsUserDefined))
+            {
+                removedArguments.Add(argument.Span);
+            }
         }
 
-        return new SignatureCallSite(argumentList.Span, bindings);
+        return new SignatureCallSite(argumentList.Span, bindings, removedArguments);
     }
 
     private static bool SignatureMethodsMatch(IMethodSymbol candidate, IMethodSymbol related)
@@ -701,6 +729,36 @@ internal sealed partial class RoslynAnalysisService
         };
     }
 
+    private static IReadOnlyList<DocumentMove> GetDocumentMoves(
+        Solution originalSolution, Solution changedSolution, IEnumerable<DocumentId> changedDocumentIds)
+    {
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var moves = new Dictionary<string, DocumentMove>(pathComparer);
+        foreach (var documentId in changedDocumentIds)
+        {
+            var original = originalSolution.GetDocument(documentId);
+            var changed = changedSolution.GetDocument(documentId);
+            if (original?.FilePath is not { } oldFile || changed is null)
+            {
+                continue;
+            }
+
+            var newFile = changed.FilePath ?? oldFile;
+            // Roslyn can update the logical name while leaving the underlying FilePath untouched.
+            if (StringComparer.Ordinal.Equals(oldFile, newFile) && original.Name != changed.Name)
+            {
+                newFile = Path.Combine(Path.GetDirectoryName(oldFile)!, changed.Name);
+            }
+
+            if (!StringComparer.Ordinal.Equals(oldFile, newFile))
+            {
+                moves.TryAdd(oldFile, new DocumentMove(oldFile, newFile));
+            }
+        }
+
+        return moves.Values.OrderBy(move => move.OldFile, pathComparer).ToArray();
+    }
+
     /// <summary>
     /// Captures or compares a bounded compiler/analyzer diagnostic baseline.
     /// </summary>
@@ -721,7 +779,8 @@ internal sealed partial class RoslynAnalysisService
             selectedProjectIds,
             severity,
             includeAnalyzers,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            includeDeclarationIdentity: true).ConfigureAwait(false);
 
         if (string.IsNullOrWhiteSpace(baselineToken))
         {
@@ -810,7 +869,7 @@ internal sealed partial class RoslynAnalysisService
 
         foreach (var path in documentPaths ?? [])
         {
-            var document = FindDocument(snapshot.Solution, path);
+            var document = FindDocument(SelectProjects(snapshot.Solution, projectName), path);
             var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
             var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
             if (root is null || model is null)
@@ -1033,7 +1092,8 @@ internal sealed partial class RoslynAnalysisService
         IReadOnlySet<ProjectId> projectIds,
         DiagnosticSeverity minimumSeverity,
         bool includeAnalyzers,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeDeclarationIdentity = false)
     {
         var results = new List<DiagnosticRecord>();
         foreach (var project in solution.Projects.Where(project => projectIds.Contains(project.Id) && project.Language == LanguageNames.CSharp))
@@ -1050,6 +1110,7 @@ internal sealed partial class RoslynAnalysisService
             var diagnostics = await GetProjectDiagnosticsAsync(
                 compilation, project, analyzers, includeSuppressed: false, cancellationToken).ConfigureAwait(false);
 
+            var semanticModels = new Dictionary<SyntaxTree, SemanticModel>();
             foreach (var diagnostic in diagnostics.Where(diagnostic => diagnostic.Severity >= minimumSeverity))
             {
                 var location = diagnostic.Location;
@@ -1057,23 +1118,57 @@ internal sealed partial class RoslynAnalysisService
                 var span = location.SourceSpan;
                 var source = location.SourceTree?.GetText(cancellationToken);
                 var anchor = source is null ? null : source.ToString(new TextSpan(span.Start, Math.Min(span.Length, 160)));
+                string? declaration = null;
+                if (includeDeclarationIdentity && location.SourceTree is { } tree && span.Start < tree.Length && compilation.ContainsSyntaxTree(tree))
+                {
+                    if (!semanticModels.TryGetValue(tree, out var model))
+                    {
+                        model = compilation.GetSemanticModel(tree);
+                        semanticModels.Add(tree, model);
+                    }
+
+                    declaration = GetDiagnosticDeclarationIdentity(model, span.Start, cancellationToken);
+                }
+
                 results.Add(new DiagnosticRecord(
                     project.Name,
                     diagnostic.Id,
-                    diagnostic.Severity.ToString(),
+                    diagnostic.Severity,
                     diagnostic.GetMessage(),
                     lineSpan.Path,
                     location.IsInSource ? lineSpan.StartLinePosition.Line + 1 : null,
                     location.IsInSource ? lineSpan.StartLinePosition.Character + 1 : null,
                     project.FilePath,
-                    anchor));
+                    anchor,
+                    declaration));
             }
         }
 
-        return results.OrderByDescending(record => record.Severity, StringComparer.Ordinal)
+        return OrderDiagnosticRecords(results);
+    }
+
+    private static string? GetDiagnosticDeclarationIdentity(SemanticModel model, int position, CancellationToken cancellationToken)
+    {
+        var token = model.SyntaxTree.GetRoot(cancellationToken).FindToken(position, findInsideTrivia: true);
+        var owner = token.Parent?.AncestorsAndSelf()
+            .Where(node => node is MemberDeclarationSyntax or LocalFunctionStatementSyntax or AccessorDeclarationSyntax ||
+                           node is VariableDeclaratorSyntax { Parent.Parent: BaseFieldDeclarationSyntax })
+            .Select(node => model.GetDeclaredSymbol(node, cancellationToken))
+            .FirstOrDefault(symbol => symbol is not null)
+            ?? model.GetEnclosingSymbol(position, cancellationToken);
+
+        return owner is IMethodSymbol { MethodKind: MethodKind.LocalFunction, ContainingSymbol: { } containing }
+            ? $"{SymbolResolver.GetStableId(containing)}/{SymbolResolver.GetStableId(owner)}"
+            : owner is null ? null : SymbolResolver.GetStableId(owner);
+    }
+
+    private static DiagnosticRecord[] OrderDiagnosticRecords(IEnumerable<DiagnosticRecord> results)
+    {
+        return results.OrderByDescending(record => record.SeverityLevel)
             .ThenBy(record => record.Project, StringComparer.Ordinal)
             .ThenBy(record => record.File, StringComparer.OrdinalIgnoreCase)
             .ThenBy(record => record.Line)
+            .ThenBy(record => record.Column)
             .ToArray();
     }
 
@@ -1097,7 +1192,7 @@ internal sealed partial class RoslynAnalysisService
             resolved.AddRange(unmatchedOld.Skip(movedCount));
         }
 
-        return (introduced, resolved);
+        return (OrderDiagnosticRecords(introduced), OrderDiagnosticRecords(resolved));
     }
 
     private static List<DiagnosticRecord> SubtractDiagnosticPositions(
@@ -1157,7 +1252,12 @@ internal sealed partial class RoslynAnalysisService
         public bool Truncated => Changes.Count < TotalChanges || OmittedOversizedEdits > 0;
     }
 
-    private sealed record SignatureCallSite(TextSpan Span, IReadOnlyList<SignatureArgumentBinding> Bindings);
+    private sealed record DocumentMove(string OldFile, string NewFile);
+
+    private sealed record SignatureCallSite(
+        TextSpan Span,
+        IReadOnlyList<SignatureArgumentBinding> Bindings,
+        IReadOnlyList<TextSpan> RemovedArgumentsRequiringReview);
 
     private sealed record SignatureArgumentBinding(IParameterSymbol Parameter, bool IsExpanded);
 
@@ -1173,18 +1273,21 @@ internal sealed partial class RoslynAnalysisService
     private sealed record DiagnosticRecord(
         string Project,
         string Id,
-        string Severity,
+        [property: JsonIgnore] DiagnosticSeverity SeverityLevel,
         string Message,
         string? File,
         int? Line,
         int? Column,
         [property: JsonIgnore] string? ProjectPath,
-        [property: JsonIgnore] string? Anchor)
+        [property: JsonIgnore] string? Anchor,
+        [property: JsonIgnore] string? Declaration)
     {
+        public string Severity => SeverityLevel.ToString();
+
         public string StableKey => $"{Project}|{Id}|{Severity}|{Message}|{File}|{Line}|{Column}";
 
         [JsonIgnore]
-        public (string Project, string? ProjectPath, string Id, string Severity, string Message, string? File, string? Anchor)
-            Identity => (Project, ProjectPath, Id, Severity, Message, File, Anchor);
+        public (string Project, string? ProjectPath, string Id, DiagnosticSeverity Severity, string Message, string? File, string? Anchor, string? Declaration)
+            Identity => (Project, ProjectPath, Id, SeverityLevel, Message, File, Anchor, Declaration);
     }
 }

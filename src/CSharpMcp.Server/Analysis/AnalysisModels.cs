@@ -1,5 +1,7 @@
 namespace CSharpMcp.Analysis;
 
+internal sealed class AmbiguousDocumentException(string message) : InvalidOperationException(message);
+
 /// <summary>
 /// Identifies a source position without returning a full document to the model.
 /// </summary>

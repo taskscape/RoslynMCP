@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -5,6 +6,7 @@ using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Serilog;
 
 namespace CSharpMcp.Analysis;
 
@@ -13,6 +15,7 @@ namespace CSharpMcp.Analysis;
 /// </summary>
 internal sealed partial class RoslynAnalysisService
 {
+    private static readonly JsonSerializerOptions ApiJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly Regex StackFramePattern = new(
         @"\bat\s+(?<symbol>[^\r\n]+?)(?:\s+in\s+(?<file>.*?):line\s+(?<line>\d+))?\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
@@ -51,8 +54,10 @@ internal sealed partial class RoslynAnalysisService
             CollectPublicApi(compilation.Assembly.GlobalNamespace, project.Name, sourceOnly: true, current);
         }
 
-        current = current.DistinctBy(item => item.Id, StringComparer.Ordinal)
+        current = current.DistinctBy(GetApiSurfaceKey)
             .OrderBy(item => item.Id, StringComparer.Ordinal)
+            .ThenBy(item => item.Project, StringComparer.Ordinal)
+            .ThenBy(item => item.AssemblyName, StringComparer.Ordinal)
             .ToList();
         IReadOnlyList<ApiSurfaceItem>? baseline = null;
         OfficialApiCompatResult? officialApiCompat = null;
@@ -75,24 +80,47 @@ internal sealed partial class RoslynAnalysisService
         var changes = new List<object>();
         if (baseline is not null)
         {
-            var currentById = current.ToDictionary(item => item.Id, StringComparer.Ordinal);
-            var baselineById = baseline.DistinctBy(item => item.Id, StringComparer.Ordinal).ToDictionary(item => item.Id, StringComparer.Ordinal);
-            foreach (var item in baseline.Where(item => !currentById.ContainsKey(item.Id)))
+            var currentById = current.ToDictionary(GetApiSurfaceKey);
+            var baselineById = new Dictionary<(string Project, string? AssemblyName, string Id), ApiSurfaceItem>();
+            var assembliesByProject = projects.GroupBy(project => project.Name, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Select(project => project.AssemblyName).Distinct(StringComparer.Ordinal).ToArray(), StringComparer.Ordinal);
+            foreach (var item in baseline)
+            {
+                var matchingProject = officialApiCompat is not null ||
+                    string.IsNullOrEmpty(item.Project) && projects.Length == 1
+                        ? projects[0].Name
+                        : item.Project ?? string.Empty;
+                var matchingAssembly = officialApiCompat is not null ? projects[0].AssemblyName : item.AssemblyName;
+                if (matchingAssembly is null && assembliesByProject.TryGetValue(matchingProject, out var assemblyNames))
+                {
+                    if (assemblyNames.Length > 1)
+                    {
+                        throw new ArgumentException($"The baseline project '{matchingProject}' matches multiple assemblies. Regenerate its surface with assembly names.", nameof(baselinePath));
+                    }
+
+                    matchingAssembly = assemblyNames.SingleOrDefault();
+                }
+
+                baselineById.TryAdd((matchingProject, matchingAssembly, item.Id), item);
+            }
+
+            foreach (var (_, item) in baselineById.Where(entry => !currentById.ContainsKey(entry.Key)))
             {
                 changes.Add(new { severity = "Breaking", change = "removed", baseline = item, current = (ApiSurfaceItem?)null });
             }
 
-            foreach (var item in current.Where(item => !baselineById.ContainsKey(item.Id)))
+            foreach (var item in current)
             {
-                changes.Add(new { severity = "NonBreaking", change = "added", baseline = (ApiSurfaceItem?)null, current = item });
-            }
-
-            foreach (var item in current.Where(item => baselineById.ContainsKey(item.Id)))
-            {
-                var previous = baselineById[item.Id];
-                if (!previous.Kind.Equals(item.Kind, StringComparison.Ordinal) ||
+                if (!baselineById.TryGetValue(GetApiSurfaceKey(item), out var previous))
+                {
+                    changes.Add(new { severity = "NonBreaking", change = "added", baseline = (ApiSurfaceItem?)null, current = item });
+                }
+                else if (!previous.Kind.Equals(item.Kind, StringComparison.Ordinal) ||
                     AccessibilityRank(item.Accessibility) < AccessibilityRank(previous.Accessibility) ||
-                    !string.Equals(previous.ContractFingerprint, item.ContractFingerprint, StringComparison.Ordinal))
+                    !string.Equals(previous.ContractFingerprint, item.ContractFingerprint, StringComparison.Ordinal) ||
+                    !string.Equals(previous.Signature, item.Signature, StringComparison.Ordinal) ||
+                    previous.MemberContract is { } previousContract && item.MemberContract is { } currentContract &&
+                        !JsonElement.DeepEquals(previousContract, currentContract))
                 {
                     changes.Add(new { severity = "Breaking", change = "contract-changed", baseline = previous, current = item });
                 }
@@ -150,6 +178,7 @@ internal sealed partial class RoslynAnalysisService
         int endLine,
         int endColumn,
         string kind,
+        string? projectName,
         CancellationToken cancellationToken)
     {
         var normalizedKind = kind.Trim().ToLowerInvariant();
@@ -159,7 +188,7 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
-        var document = FindDocument(snapshot.Solution, documentPath);
+        var document = FindDocument(SelectProjects(snapshot.Solution, projectName), documentPath);
         var (model, root, start) = await GetSemanticPositionAsync(document, startLine, startColumn, cancellationToken).ConfigureAwait(false);
         var (_, _, end) = await GetSemanticPositionAsync(document, endLine, endColumn, cancellationToken).ConfigureAwait(false);
         if (end < start)
@@ -185,6 +214,7 @@ internal sealed partial class RoslynAnalysisService
         var data = new
         {
             document = document.FilePath,
+            project = document.Project.Name,
             analyzedSpan = new
             {
                 start = await CreatePositionAsync(document, first.GetLocation(), cancellationToken).ConfigureAwait(false),
@@ -548,8 +578,61 @@ internal sealed partial class RoslynAnalysisService
             baseType,
             interfaces,
             constraints,
-            contractFingerprint);
+            contractFingerprint,
+            symbol.ContainingAssembly?.Identity.Name,
+            JsonSerializer.SerializeToElement(new
+            {
+                symbol.IsStatic,
+                symbol.IsAbstract,
+                symbol.IsVirtual,
+                symbol.IsOverride,
+                symbol.IsSealed,
+                details = DescribeApiMemberContract(symbol)
+            }, ApiJsonOptions));
     }
+
+    private static (string Project, string? AssemblyName, string Id) GetApiSurfaceKey(ApiSurfaceItem item) =>
+        (item.Project, item.AssemblyName, item.Id);
+
+    private static object? DescribeApiMemberContract(ISymbol symbol) => symbol switch
+    {
+        IMethodSymbol method => new
+        {
+            method.IsExtensionMethod,
+            refKind = method.RefKind.ToString(),
+            parameters = DescribeApiParameters(method.Parameters)
+        },
+        IPropertySymbol property => new
+        {
+            property.IsRequired,
+            refKind = property.RefKind.ToString(),
+            getter = property.GetMethod?.DeclaredAccessibility.ToString(),
+            setter = property.SetMethod?.DeclaredAccessibility.ToString(),
+            initOnly = property.SetMethod?.IsInitOnly,
+            parameters = DescribeApiParameters(property.Parameters)
+        },
+        IFieldSymbol field => new
+        {
+            field.IsRequired,
+            field.IsReadOnly,
+            field.IsConst
+        },
+        INamedTypeSymbol type => new
+        {
+            kind = type.TypeKind.ToString(),
+            type.IsReadOnly,
+            type.IsRefLikeType
+        },
+        _ => null
+    };
+
+    private static object DescribeApiParameters(IEnumerable<IParameterSymbol> parameters) => parameters.Select(parameter => new
+    {
+        parameter.Name,
+        refKind = parameter.RefKind.ToString(),
+        parameter.IsOptional,
+        parameter.IsParams
+    }).ToArray();
 
     /// <summary>
     /// Produces deterministic generic-constraint text for baseline comparisons.
@@ -583,7 +666,7 @@ internal sealed partial class RoslynAnalysisService
             var element = document.RootElement.ValueKind == JsonValueKind.Array
                 ? document.RootElement
                 : document.RootElement.GetProperty("apis");
-            return JsonSerializer.Deserialize<ApiSurfaceItem[]>(element.GetRawText(), new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [];
+            return element.Deserialize<ApiSurfaceItem[]>(ApiJsonOptions) ?? [];
         }
 
         if (!Path.GetExtension(fullPath).Equals(".dll", StringComparison.OrdinalIgnoreCase))
@@ -660,28 +743,70 @@ internal sealed partial class RoslynAnalysisService
                 startInfo.ArgumentList.Add(argument);
             }
 
-            using var process = Process.Start(startInfo)
-                ?? throw new InvalidOperationException("Could not start the Microsoft ApiCompat tool.");
-            var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            var lines = string.Join(Environment.NewLine, await outputTask.ConfigureAwait(false), await errorTask.ConfigureAwait(false))
+            var (exitCode, output, error) = await RunApiCompatProcessAsync(startInfo, cancellationToken).ConfigureAwait(false);
+            var lines = string.Join(Environment.NewLine, output, error)
                 .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             var limit = BoundLimit(maxResults);
             return new OfficialApiCompatResult(
                 "Microsoft.DotNet.ApiCompat.Tool",
-                process.ExitCode,
-                process.ExitCode == 0,
+                exitCode,
+                exitCode == 0,
                 lines.Length,
                 lines.Take(limit).ToArray(),
                 lines.Length > limit);
         }
         finally
         {
-            // This path is a uniquely-created child of the OS temp directory and contains only this request's emitted assembly.
-            Directory.Delete(tempDirectory, recursive: true);
+            try
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Log.Warning(exception, "Could not remove the ApiCompat temporary directory {Directory}", tempDirectory);
+            }
+        }
+    }
+
+    internal static async Task<(int ExitCode, string Output, string Error)> RunApiCompatProcessAsync(
+        ProcessStartInfo startInfo,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Could not start the Microsoft ApiCompat tool.");
+        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        try
+        {
+            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
+            return (process.ExitCode, await outputTask.ConfigureAwait(false), await errorTask.ConfigureAwait(false));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+
+                using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await process.WaitForExitAsync(exitTimeout.Token).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException) when (process.HasExited)
+            {
+                // The process exited while cancellation was being handled.
+            }
+            catch (Exception exception) when (exception is Win32Exception or InvalidOperationException or AggregateException or OperationCanceledException)
+            {
+                Log.Warning(exception, "Could not stop the ApiCompat process {ProcessId} after cancellation", process.Id);
+            }
+
+            throw;
         }
     }
 
@@ -741,8 +866,14 @@ internal sealed partial class RoslynAnalysisService
                 }
 
                 results.AddRange(root.DescendantNodes()
-                    .Where(node => node is BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax)
-                    .Select(node => model.GetDeclaredSymbol(node, cancellationToken))
+                    .Where(node => node is BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax or AccessorDeclarationSyntax or
+                        PropertyDeclarationSyntax { ExpressionBody: not null } or IndexerDeclarationSyntax { ExpressionBody: not null })
+                    .Select(node => model.GetDeclaredSymbol(node, cancellationToken) switch
+                    {
+                        IMethodSymbol method => method,
+                        IPropertySymbol property => property.GetMethod,
+                        _ => null
+                    })
                     .OfType<IMethodSymbol>());
             }
         }
@@ -836,7 +967,9 @@ internal sealed partial class RoslynAnalysisService
         string? BaseType = null,
         IReadOnlyList<string>? Interfaces = null,
         IReadOnlyList<string>? TypeParameterConstraints = null,
-        string? ContractFingerprint = null);
+        string? ContractFingerprint = null,
+        string? AssemblyName = null,
+        JsonElement? MemberContract = null);
 
     private sealed record OfficialApiCompatResult(
         string Engine,

@@ -132,10 +132,9 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 Filename: "{app}\config\registration-state.json"; Description: "View MCP client registration results"; Flags: postinstall shellexec skipifsilent skipifdoesntexist
 
 [UninstallRun]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Unregister-CSharpMcpClients.ps1"" -StatePath ""{app}\config\registration-state.json"""; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveCSharpMcpClientRegistrations"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Unregister-CSharpMcpClients.ps1"" -StatePath ""{app}\config\registration-state.json"" -RemoveInstallerState"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveCSharpMcpClientRegistrations"
 
 [UninstallDelete]
-Type: files; Name: "{app}\config\registration-state.json"
 Type: files; Name: "{app}\config\installation.ini"
 Type: dirifempty; Name: "{app}\config"
 Type: dirifempty; Name: "{app}"

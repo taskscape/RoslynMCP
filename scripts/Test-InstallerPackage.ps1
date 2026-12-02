@@ -19,6 +19,73 @@ if (-not (Test-Path -LiteralPath $resolvedInstallerPath -PathType Leaf))
     throw "The installer does not exist at '$resolvedInstallerPath'."
 }
 
+# Inno uses AppId for the per-user uninstall key even when /DIR is different.
+$productionUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{CB0C9573-135F-4AF8-A62B-294CF370BE78}_is1'
+if (Test-Path -LiteralPath $productionUninstallKey)
+{
+    throw 'CSharpMCP is already installed for this Windows user. Run the package smoke test in a clean Windows profile or VM to protect that installation.'
+}
+
+function Test-InstalledServerStartup
+{
+    param([string] $ServerPath, [string] $LogDirectory)
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($ServerPath)
+    $startInfo.WorkingDirectory = Split-Path -Parent $ServerPath
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.EnvironmentVariables['CSHARPMCP_LOG_DIRECTORY'] = $LogDirectory
+
+    $conventionalHosts = @(
+        (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe'),
+        (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\dotnet\dotnet.exe')
+    )
+    if ($conventionalHosts | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    {
+        $startInfo.EnvironmentVariables['PATH'] = "${env:SystemRoot}\system32;$env:SystemRoot"
+        foreach ($name in @('DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_HOST_PATH', 'DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR'))
+        {
+            $startInfo.EnvironmentVariables.Remove($name)
+        }
+    }
+
+    $server = [System.Diagnostics.Process]::Start($startInfo)
+    try
+    {
+        $stderr = $server.StandardError.ReadToEndAsync()
+        $firstMessage = $server.StandardOutput.ReadLineAsync()
+        $server.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"installer-smoke","version":"1"}}}')
+        if (-not $firstMessage.Wait(30000))
+        {
+            throw 'The packaged MCP server did not respond to initialization within 30 seconds.'
+        }
+        if ([string]::IsNullOrWhiteSpace($firstMessage.Result))
+        {
+            $details = if ($stderr.Wait(1000)) { $stderr.Result } else { '' }
+            throw "The packaged MCP server closed stdout before initialization. $details"
+        }
+        $response = $firstMessage.Result | ConvertFrom-Json
+        if ($response.id -ne 1 -or -not $response.PSObject.Properties['result'] -or
+            $response.result.serverInfo.name -ne 'csharp-roslyn')
+        {
+            throw "The packaged MCP server did not return the expected initialization response: $($firstMessage.Result)"
+        }
+    }
+    finally
+    {
+        $server.StandardInput.Close()
+        if (-not $server.WaitForExit(3000))
+        {
+            $server.Kill()
+            $null = $server.WaitForExit(3000)
+        }
+        $server.Dispose()
+    }
+}
+
 $smokePath = Join-Path ([System.IO.Path]::GetTempPath()) ("CSharpMCP-InstallerSmoke-" + [guid]::NewGuid().ToString('N'))
 $smokePath = [System.IO.Path]::GetFullPath($smokePath)
 $skillsProfilePath = "$smokePath-skills"
@@ -60,6 +127,7 @@ try
             throw "Smoke installation is missing '$relativePath'."
         }
     }
+    Test-InstalledServerStartup -ServerPath (Join-Path $smokePath 'server\CSharpMcp.Server.exe') -LogDirectory (Join-Path $skillsProfilePath 'logs')
 
     $installedSkills = @(Get-ChildItem -LiteralPath (Join-Path $smokePath '.agents\skills') -Directory)
     if ($installedSkills.Count -ne 34)
@@ -137,4 +205,4 @@ if (Test-Path -LiteralPath $smokePath)
     throw "Smoke uninstall left files under '$smokePath': $($remainingFiles -join '; ')"
 }
 
-Write-Host 'Installer smoke test passed: SDK prerequisite detection, payload, 34 Codex skills, 34 Claude skills, registration isolation, and clean uninstall were verified.'
+Write-Host 'Installer smoke test passed: SDK prerequisite detection, MCP initialization, payload, 34 Codex skills, 34 Claude skills, registration isolation, and clean uninstall were verified.'
