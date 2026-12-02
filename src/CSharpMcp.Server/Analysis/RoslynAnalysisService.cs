@@ -7,6 +7,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Serilog;
 
 namespace CSharpMcp.Analysis;
 
@@ -413,12 +414,26 @@ internal sealed partial class RoslynAnalysisService
             var analyzers = includeAnalyzers
                 ? project.AnalyzerReferences.SelectMany(reference => reference.GetAnalyzers(project.Language)).ToImmutableArray()
                 : [];
-            foreach (var diagnosticGroup in analyzers
-                         .SelectMany(analyzer => analyzer.SupportedDiagnostics.Select(descriptor => new { analyzer, descriptor.Id }))
+            var analyzerDescriptors = new List<(string Id, Type AnalyzerType)>();
+            foreach (var analyzer in analyzers)
+            {
+                try
+                {
+                    var analyzerType = analyzer.GetType();
+                    analyzerDescriptors.AddRange(analyzer.SupportedDiagnostics.Select(descriptor => (descriptor.Id, analyzerType)));
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    // Attribute diagnostics only when descriptors are available. Let Roslyn report the analyzer failure.
+                    Log.Warning(exception, "Could not read diagnostic descriptors for {AnalyzerType}", analyzer.GetType().FullName);
+                }
+            }
+
+            foreach (var diagnosticGroup in analyzerDescriptors
                          .GroupBy(item => item.Id, StringComparer.OrdinalIgnoreCase))
             {
                 analyzerIdentities[(project.Id, diagnosticGroup.Key)] = diagnosticGroup
-                    .Select(item => item.analyzer.GetType())
+                    .Select(item => item.AnalyzerType)
                     .Distinct()
                     .Select(type => new AnalyzerIdentityDescriptor(
                         type.FullName ?? type.Name,

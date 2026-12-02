@@ -17,7 +17,9 @@ param(
 
     [string] $SkillsUserProfilePath,
 
-    [switch] $RestoreApiCompat
+    [switch] $RestoreApiCompat,
+
+    [string] $DotNetHostPath
 )
 
 Set-StrictMode -Version Latest
@@ -122,10 +124,12 @@ function Invoke-ExternalCommand
         [string[]] $Arguments,
 
         [switch] $UseUserScope,
+        [string] $WorkingDirectory,
         [int] $TimeoutMilliseconds = 20000
     )
 
-    $result = Invoke-ClientCommand -Command $Command -Arguments $Arguments -UseUserScope:$UseUserScope -TimeoutMilliseconds $TimeoutMilliseconds
+    $result = Invoke-ClientCommand -Command $Command -Arguments $Arguments -UseUserScope:$UseUserScope `
+        -WorkingDirectory $WorkingDirectory -TimeoutMilliseconds $TimeoutMilliseconds
     if ($result.ExitCode -ne 0)
     {
         $diagnostics.Add([pscustomobject]@{
@@ -144,13 +148,15 @@ function Get-ClientRegistration
 {
     param(
         [System.Management.Automation.CommandInfo] $Command,
+        [string] $ClientName,
         [switch] $VerifyAdd
     )
 
+    $arguments = @(Get-ClientRegistrationArguments -Client $ClientName)
     $allAttemptsAbsent = $true
     for ($attempt = 1; $attempt -le 3; $attempt++)
     {
-        $lookup = Invoke-ExternalCommand -Command $Command -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
+        $lookup = Invoke-ExternalCommand -Command $Command -Arguments $arguments -UseUserScope
         $absent = Test-ClientRegistrationAbsent -Result $lookup
         if ($lookup.ExitCode -eq 0 -or ($absent -and -not $VerifyAdd))
         {
@@ -175,6 +181,7 @@ function Register-Client
     $previousRegistration = $clientRegistrations[$ClientName]
     $previouslyOwned = $null -ne $previousRegistration -and $previousRegistration.InstalledByInstaller
     $awaitingVerification = Test-PendingClientRegistration -Registration $previousRegistration
+    $expectedConfiguration = Get-InstallerClientConfiguration -Registration $previousRegistration
     $commandName = if ($ClientName -eq 'Codex') { 'codex' } else { 'claude' }
     $command = Find-ClientCommand -Name $commandName
     if ($null -eq $command)
@@ -185,21 +192,29 @@ function Register-Client
             Status = 'client-not-found'
             InstalledByInstaller = $previouslyOwned
             AwaitingVerification = $awaitingVerification
+            ExpectedConfiguration = $expectedConfiguration
             Details = "$commandName was not found on PATH; registration was skipped."
         }
     }
 
-    $lookup = Get-ClientRegistration -Command $command -VerifyAdd:$awaitingVerification
+    $lookup = Get-ClientRegistration -Command $command -ClientName $ClientName -VerifyAdd:$awaitingVerification
     $existing = $lookup.Result
     if ($existing.ExitCode -eq 0)
     {
+        $stillOwned = ($previouslyOwned -or $awaitingVerification) -and
+            (Test-InstalledServerRegistration -Output $existing.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName)
+        $details = if (($previouslyOwned -or $awaitingVerification) -and -not $stillOwned) {
+            if ($null -eq $expectedConfiguration) { 'The legacy registration was preserved because its original settings were never recorded.' }
+            else { 'The registration was preserved because its current settings could not be matched to the installer configuration.' }
+        }
+        else { 'An existing csharp_roslyn registration was preserved unchanged.' }
         return [pscustomobject]@{
             Client = $ClientName
             CommandFound = $true
             Status = 'already-configured'
-            InstalledByInstaller = ($previouslyOwned -or $awaitingVerification) -and
-                (Test-InstalledServerRegistration -Output $existing.Output -ServerPath $resolvedServerPath -Client $ClientName)
-            Details = 'An existing csharp_roslyn registration was preserved unchanged.'
+            InstalledByInstaller = $stillOwned
+            ExpectedConfiguration = $expectedConfiguration
+            Details = $details
         }
     }
 
@@ -211,6 +226,7 @@ function Register-Client
             Status = 'discovery-failed'
             InstalledByInstaller = $previouslyOwned
             AwaitingVerification = $awaitingVerification
+            ExpectedConfiguration = $expectedConfiguration
             Details = "Could not establish whether csharp_roslyn exists after three attempts; registration was preserved. Exit code $($existing.ExitCode): $($existing.Output -join ' ')"
         }
     }
@@ -247,27 +263,30 @@ function Register-Client
     }
 
     # Keep ownership evidence before the external command can change the client's configuration.
+    $expectedConfiguration = New-InstallerClientConfiguration -ServerPath $resolvedServerPath -ToolGroups $ToolGroups
     $pending = [pscustomobject]@{
         Client = $ClientName
         CommandFound = $true
         Status = 'verification-pending'
         InstalledByInstaller = $false
         AwaitingVerification = $true
+        ExpectedConfiguration = $expectedConfiguration
         Details = 'The user-scope lookup found no existing registration. The installer will attempt to add one.'
     }
     $clientRegistrations[$ClientName] = $pending
     Save-RegistrationState
 
     $registration = Invoke-ExternalCommand -Command $command -Arguments $arguments -UseUserScope
-    $verification = Get-ClientRegistration -Command $command -VerifyAdd
+    $verification = Get-ClientRegistration -Command $command -ClientName $ClientName -VerifyAdd
     if ($verification.Result.ExitCode -eq 0 -and
-        (Test-InstalledServerRegistration -Output $verification.Result.Output -ServerPath $resolvedServerPath -Client $ClientName))
+        (Test-InstalledServerRegistration -Output $verification.Result.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName))
     {
         return [pscustomobject]@{
             Client = $ClientName
             CommandFound = $true
             Status = 'registered'
             InstalledByInstaller = $true
+            ExpectedConfiguration = $expectedConfiguration
             Details = 'The installer added the csharp_roslyn MCP registration.'
         }
     }
@@ -275,7 +294,7 @@ function Register-Client
     if ($registration.ExitCode -eq 0 -or -not $verification.Absent -or $registration.TimedOut)
     {
         $pending.Status = 'verification-failed'
-        $pending.Details = "Could not verify the installed server path and scope after add exited with code $($registration.ExitCode). The next repair can verify ownership."
+        $pending.Details = "Could not verify the installed registration settings after add exited with code $($registration.ExitCode). The next repair can verify ownership."
         return $pending
     }
 
@@ -345,15 +364,44 @@ if ($InstallSkills)
     }
 }
 
+function Find-DotNetSdkCommand
+{
+    param([string] $WorkingDirectory)
+
+    $candidates = @($DotNetHostPath, $env:DOTNET_HOST_PATH)
+    foreach ($directory in @([Environment]::GetFolderPath('ProgramFiles'), $env:ProgramW6432))
+    {
+        if ($directory) { $candidates += Join-Path $directory 'dotnet\dotnet.exe' }
+    }
+    $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
+    if ($localApplicationData) { $candidates += Join-Path $localApplicationData 'Microsoft\dotnet\dotnet.exe' }
+    $pathCommand = Find-ClientCommand -Name 'dotnet'
+    if ($null -ne $pathCommand) { $candidates += $pathCommand.Source }
+
+    foreach ($candidate in ($candidates | Where-Object { $_ } | Select-Object -Unique))
+    {
+        if (-not [System.IO.Path]::IsPathRooted($candidate) -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $command = Find-ClientCommand -Name $candidate
+        if ($null -eq $command) { continue }
+        $version = Invoke-ExternalCommand -Command $command -Arguments @('--version') -WorkingDirectory $WorkingDirectory
+        if ($version.ExitCode -eq 0 -and $version.StandardOutput -match '^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$')
+        {
+            return $command
+        }
+    }
+}
+
 if ($RestoreApiCompat)
 {
-    $dotnet = Find-ClientCommand -Name 'dotnet'
-    $manifestPath = Join-Path (Split-Path -Parent $resolvedServerPath) '.config\dotnet-tools.json'
-    if ($null -ne $dotnet -and (Test-Path -LiteralPath $manifestPath -PathType Leaf))
+    $manifestDirectory = Split-Path -Parent $resolvedServerPath
+    $manifestPath = Join-Path $manifestDirectory '.config\dotnet-tools.json'
+    $dotnet = if (Test-Path -LiteralPath $manifestPath -PathType Leaf) { Find-DotNetSdkCommand -WorkingDirectory $manifestDirectory }
+    if ($null -ne $dotnet)
     {
         if ($registrationCmdlet.ShouldProcess('ApiCompat', "Restore the optional tool manifest '$manifestPath'"))
         {
-            $restore = Invoke-ExternalCommand -Command $dotnet -Arguments @('tool', 'restore', '--tool-manifest', $manifestPath) -TimeoutMilliseconds 120000
+            $restore = Invoke-ExternalCommand -Command $dotnet -Arguments @('tool', 'restore', '--tool-manifest', $manifestPath) `
+                -WorkingDirectory $manifestDirectory -TimeoutMilliseconds 120000
             $results.Add([pscustomobject]@{
                 Client = 'ApiCompat'
                 CommandFound = $true

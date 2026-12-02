@@ -31,7 +31,13 @@ $resolvedStatePath = [System.IO.Path]::GetFullPath($StatePath)
 
 function Remove-OwnedRegistration
 {
-    param([string] $Client)
+    param([string] $Client, [psobject] $ExpectedConfiguration)
+
+    if ($null -eq $ExpectedConfiguration)
+    {
+        Write-Host "${Client}: preserved the legacy registration because its original settings were never recorded."
+        return
+    }
 
     $commandName = if ($Client -eq 'Codex') { 'codex' } else { 'claude' }
     $command = Find-ClientCommand -Name $commandName
@@ -40,17 +46,18 @@ function Remove-OwnedRegistration
         return "$commandName is unavailable on PATH."
     }
 
+    $lookupArguments = @(Get-ClientRegistrationArguments -Client $Client)
     for ($attempt = 1; $attempt -le 3; $attempt++)
     {
-        $lookup = Invoke-ClientCommand -Command $command -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
+        $lookup = Invoke-ClientCommand -Command $command -Arguments $lookupArguments -UseUserScope
         if (Test-ClientRegistrationAbsent -Result $lookup) { return }
         if ($lookup.ExitCode -ne 0)
         {
             $failure = "Lookup exited with code $($lookup.ExitCode): $($lookup.Output -join ' ')"
         }
-        elseif (-not (Test-InstalledServerRegistration -Output $lookup.Output -ServerPath $serverPath -Client $Client))
+        elseif (-not (Test-InstalledServerRegistration -Output $lookup.StandardOutput -ExpectedConfiguration $ExpectedConfiguration -Client $Client))
         {
-            Write-Host "${Client}: preserved the current registration because it does not match the installed server in user scope."
+            Write-Host "${Client}: preserved the registration because its current settings could not be matched to the installer configuration."
             return
         }
         elseif (-not $unregistrationCmdlet.ShouldProcess($Client, 'Remove installer-owned csharp_roslyn registration'))
@@ -84,7 +91,8 @@ $unresolved = @(
             continue
         }
 
-        $failure = Remove-OwnedRegistration -Client $registration.Client
+        $expectedConfiguration = Get-InstallerClientConfiguration -Registration $registration
+        $failure = Remove-OwnedRegistration -Client $registration.Client -ExpectedConfiguration $expectedConfiguration
         if ($failure)
         {
             [pscustomobject]@{
@@ -92,6 +100,7 @@ $unresolved = @(
                 Status = 'cleanup-pending'
                 InstalledByInstaller = [bool] $registration.InstalledByInstaller
                 AwaitingVerification = Test-PendingClientRegistration -Registration $registration
+                ExpectedConfiguration = $expectedConfiguration
                 Details = $failure
             }
         }

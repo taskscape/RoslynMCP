@@ -1,3 +1,5 @@
+using System.Collections.Immutable;
+using System.Reflection;
 using CSharpMcp.Workspace;
 using CSharpMcp.Infrastructure;
 using System.Text.Json;
@@ -15,6 +17,9 @@ namespace CSharpMcp.Analysis;
 /// </summary>
 internal sealed partial class RoslynAnalysisService
 {
+    private static readonly Func<Project, CancellationToken, ValueTask<ImmutableArray<Diagnostic>>>? ReadGeneratorDiagnostics =
+        BindGeneratorDiagnostics();
+
     /// <summary>
     /// Inventories source-generator candidates, generated documents, declarations, and diagnostics.
     /// </summary>
@@ -41,21 +46,26 @@ internal sealed partial class RoslynAnalysisService
         foreach (var project in projects)
         {
             var generators = project.AnalyzerReferences
-                .SelectMany(reference => reference.GetGenerators(project.Language))
-                .Select(generator => new
+                .SelectMany(reference => reference.GetGenerators(project.Language)
+                    .Select(generator => (Type: generator.GetGeneratorType(), Reference: reference)))
+                .Select(candidate => new
                 {
-                    type = generator.GetType().FullName ?? generator.GetType().Name,
-                    assembly = generator.GetType().Assembly.GetName().Name,
-                    analyzerReference = project.AnalyzerReferences.FirstOrDefault(reference =>
-                        reference.GetGenerators(project.Language).Any(candidate => ReferenceEquals(candidate, generator)))?.FullPath
+                    type = candidate.Type.FullName ?? candidate.Type.Name,
+                    assembly = candidate.Type.Assembly.GetName().Name,
+                    analyzerReference = candidate.Reference.FullPath
                 })
                 .Where(generator => string.IsNullOrWhiteSpace(generatorName) ||
                                     generator.type.Contains(generatorName, StringComparison.OrdinalIgnoreCase))
-                .DistinctBy(generator => $"{generator.assembly}|{generator.type}", StringComparer.Ordinal)
+                .DistinctBy(generator => (generator.assembly, generator.type, generator.analyzerReference))
                 .OrderBy(generator => generator.type, StringComparer.Ordinal)
                 .ToArray();
 
-            _ = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+            var generatorDiagnostics = ReadGeneratorDiagnostics is { } read
+                ? (await read(project, cancellationToken).ConfigureAwait(false))
+                    .OrderByDescending(diagnostic => diagnostic.Severity)
+                    .ThenBy(diagnostic => diagnostic.Id, StringComparer.Ordinal)
+                    .ToArray()
+                : [];
             var generatedDocuments = (await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false))
                 .Where(document => string.IsNullOrWhiteSpace(generatedDocumentId) ||
                                    document.Id.Id.ToString().Equals(generatedDocumentId, StringComparison.OrdinalIgnoreCase) ||
@@ -121,10 +131,19 @@ internal sealed partial class RoslynAnalysisService
                 projectId = project.Id.Id,
                 project = project.Name,
                 generators,
+                generatorDiagnosticsAvailable = ReadGeneratorDiagnostics is not null,
+                generatorDiagnosticCount = generatorDiagnostics.Length,
+                generatorDiagnosticsTruncated = generatorDiagnostics.Length > limit,
+                generatorDiagnostics = generatorDiagnostics.Take(limit).Select(diagnostic => new
+                {
+                    diagnostic.Id,
+                    severity = diagnostic.Severity.ToString(),
+                    message = diagnostic.GetMessage(),
+                    location = diagnostic.Location == Location.None ? null : CreatePosition(diagnostic.Location, project)
+                }).ToArray(),
                 generatedDocuments = documentResults,
                 generatedDocumentCount = generatedDocuments.Length
             });
-
         }
 
         var data = new
@@ -144,6 +163,17 @@ internal sealed partial class RoslynAnalysisService
             }
         };
         return Wrap(data, returnedDocuments, totalDocuments > returnedDocuments, snapshot);
+    }
+
+    private static Func<Project, CancellationToken, ValueTask<ImmutableArray<Diagnostic>>>? BindGeneratorDiagnostics()
+    {
+        // Use the workspace's cached generation run so diagnostics and generated documents describe the same inputs.
+        // The pinned Roslyn package exposes documents publicly, but the cached diagnostics accessor is internal.
+        var method = typeof(Project).GetMethod("GetSourceGeneratorDiagnosticsAsync", BindingFlags.Instance | BindingFlags.NonPublic,
+            binder: null, types: [typeof(CancellationToken)], modifiers: null);
+        return method?.ReturnType == typeof(ValueTask<ImmutableArray<Diagnostic>>)
+            ? method.CreateDelegate<Func<Project, CancellationToken, ValueTask<ImmutableArray<Diagnostic>>>>()
+            : null;
     }
 
     /// <summary>

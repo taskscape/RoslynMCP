@@ -226,11 +226,21 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         var generatorPath = Path.Combine(root, "CacheInputGenerator.dll");
         var runtimeAssembly = Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll");
         var supportPath = Path.Combine(root, "GeneratorSupport.dll");
-        var support = CSharpCompilation.Create("GeneratorSupport",
-            [CSharpSyntaxTree.ParseText("public static class GeneratorSupport { public static string Build(string name) => \"public sealed class \" + name + \" { }\"; }")],
-            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(supportPath);
-        Assert.True(support.Success, string.Join(Environment.NewLine, support.Diagnostics));
+        EmitSupport(supportPath, "name");
+
+        static void EmitSupport(string filePath, string nameExpression)
+        {
+            var support = CSharpCompilation.Create("GeneratorSupport",
+                [CSharpSyntaxTree.ParseText($$"""
+                    public static class GeneratorSupport
+                    {
+                        public static string Build(string name) => "public sealed class " + {{nameExpression}} + " { }";
+                    }
+                    """)],
+                [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(filePath);
+            Assert.True(support.Success, string.Join(Environment.NewLine, support.Diagnostics));
+        }
 
         void EmitGenerator(string filePath, string nameExpression)
         {
@@ -301,22 +311,43 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         Assert.False(recompiled.IsError ?? false);
         var recompiledResult = Assert.IsType<JsonElement>(recompiled.StructuredContent);
         Assert.Empty(recompiledResult.GetProperty("data").GetProperty("diagnostics").EnumerateArray());
+
+        var supportReplacement = Path.Combine(root, "SupportReplacement.dll");
+        EmitSupport(supportReplacement, "\"FromUpdatedSupport\"");
+        File.Move(supportReplacement, supportPath, overwrite: true);
+        var changedSupport = await client.CallToolAsync("diagnostics", arguments, cancellationToken: timeout.Token);
+        Assert.False(changedSupport.IsError ?? false);
+        var changedSupportResult = Assert.IsType<JsonElement>(changedSupport.StructuredContent);
+        Assert.Contains(changedSupportResult.GetProperty("data").GetProperty("diagnostics").EnumerateArray(),
+            diagnostic => diagnostic.GetProperty("id").GetString() == "CS0246");
+        Assert.NotEqual(recompiledResult.GetProperty("metadata").GetProperty("workspaceLoadedAt").GetDateTimeOffset(),
+            changedSupportResult.GetProperty("metadata").GetProperty("workspaceLoadedAt").GetDateTimeOffset());
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task AncestorPropsAndExternalImportsRefreshEvaluation(bool useAncestorProps)
+    [InlineData("ancestor")]
+    [InlineData("literal")]
+    [InlineData("evaluated")]
+    public async Task AncestorPropsAndExternalImportsRefreshEvaluation(string importKind)
     {
-        var props = Path.Combine(root, useAncestorProps ? "Directory.Build.props" : "External.props");
+        var props = Path.Combine(root, importKind == "ancestor" ? "Directory.Build.props" : "External.props");
         File.WriteAllText(props, """
             <Project><PropertyGroup><DefineConstants>FEATURE</DefineConstants></PropertyGroup></Project>
             """);
+        var import = importKind switch
+        {
+            "ancestor" => string.Empty,
+            "literal" => """<Import Project="../External.props" />""",
+            _ => """
+                <PropertyGroup><ImportDirectory>$(MSBuildProjectDirectory)/..</ImportDirectory></PropertyGroup>
+                <Import Project="$(ImportDirectory)/External.props" />
+                """
+        };
         var app = CreateProject("App", """
             #if FEATURE
             public sealed class ConditionalFeature { }
             #endif
-            """, useAncestorProps ? string.Empty : """<Import Project="../External.props" />""");
+            """, import);
         using var cache = CreateWorkspaceCache();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var original = await cache.GetSnapshotAsync(app, timeout.Token);
@@ -325,6 +356,93 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         File.WriteAllText(props, "<Project />");
         var updated = await WaitForFreshSnapshotAsync(cache, app, original, timeout.Token);
         Assert.Null((await GetCompilationAsync(updated, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+    }
+
+    [Fact]
+    public async Task CreatingAPropertyExpandedConditionalImportRefreshesEvaluation()
+    {
+        var props = Path.Combine(root, "External.props");
+        var app = CreateProject("App", """
+            #if FEATURE
+            public sealed class ConditionalFeature { }
+            #endif
+            """, """
+            <PropertyGroup><FlagsFile>$(MSBuildProjectDirectory)/../External.props</FlagsFile></PropertyGroup>
+            <Import Project="$(FlagsFile)" Condition="Exists('$(FlagsFile)')" />
+            """);
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var original = await cache.GetSnapshotAsync(app, timeout.Token);
+        Assert.Null((await GetCompilationAsync(original, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+
+        File.WriteAllText(props, """
+            <Project><PropertyGroup><DefineConstants>FEATURE</DefineConstants></PropertyGroup></Project>
+            """);
+        var updated = await cache.GetSnapshotAsync(app, timeout.Token);
+        Assert.NotSame(original, updated);
+        Assert.NotNull((await GetCompilationAsync(updated, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+    }
+
+    [Fact]
+    public async Task ExternalImportUsedByOnlyOneTargetFrameworkRefreshesTheWorkspace()
+    {
+        var props = Path.Combine(root, "External.props");
+        File.WriteAllText(props, """
+            <Project><PropertyGroup><DefineConstants>FEATURE</DefineConstants></PropertyGroup></Project>
+            """);
+        var app = CreateProject("App", """
+            #if FEATURE
+            public sealed class ConditionalFeature { }
+            #endif
+            """, """
+            <PropertyGroup>
+              <TargetFramework />
+              <TargetFrameworks>net10.0;netstandard2.1</TargetFrameworks>
+              <FlagsFile>$(MSBuildProjectDirectory)/../External.props</FlagsFile>
+            </PropertyGroup>
+            <Import Project="$(FlagsFile)" Condition="'$(TargetFramework)' == 'netstandard2.1'" />
+            """);
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var original = await cache.GetSnapshotAsync(app, timeout.Token);
+        Assert.Equal(2, original.Solution.ProjectIds.Count);
+        var standard = Assert.Single(original.Solution.Projects, project => project.Name.Contains("netstandard2.1", StringComparison.Ordinal));
+        Assert.NotNull((await GetCompilationAsync(original, standard.Name, timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+
+        File.WriteAllText(props, "<Project />");
+        var updated = await cache.GetSnapshotAsync(app, timeout.Token);
+        Assert.NotSame(original, updated);
+        Assert.Null((await GetCompilationAsync(updated, standard.Name, timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+    }
+
+    [Fact]
+    public async Task InPlaceChangesToAnExplicitCompileItemRefreshConcurrentHealthChecks()
+    {
+        var app = CreateProject("App", "public sealed class Consumer { }",
+            """<ItemGroup><Compile Include="Custom.code" /></ItemGroup>""");
+        var explicitSource = Path.Combine(Path.GetDirectoryName(app)!, "Custom.code");
+        File.WriteAllText(explicitSource, "public sealed class Original { }");
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var requestScope = cache.BeginRequest();
+        var original = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.NotNull((await GetCompilationAsync(original.Snapshot, "App", timeout.Token)).GetTypeByMetadataName("Original"));
+
+        File.WriteAllText(explicitSource, "public sealed class UpdatedType { }");
+        var requests = Enumerable.Range(0, 3).Select(_ => cache.GetHealthAsync(app, timeout.Token)).ToArray();
+        var updated = await Task.WhenAll(requests);
+        Assert.Single(updated, health => health.ReloadedForThisCheck);
+        foreach (var health in updated)
+        {
+            Assert.Equal(original.ReloadCount + 1, health.ReloadCount);
+            Assert.Equal(updated[0].LastLoadDuration, health.LastLoadDuration);
+            Assert.Equal(explicitSource, health.LastInvalidatedPath);
+            Assert.Same(updated[0].Snapshot, health.Snapshot);
+        }
+
+        var compilation = await GetCompilationAsync(updated[0].Snapshot, "App", timeout.Token);
+        Assert.NotNull(compilation.GetTypeByMetadataName("UpdatedType"));
+        Assert.Null(compilation.GetTypeByMetadataName("Original"));
     }
 
     [Fact]

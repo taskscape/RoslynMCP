@@ -237,7 +237,9 @@ internal sealed partial class RoslynAnalysisService
         var scannedDocuments = 0;
         foreach (var project in projects)
         {
-            foreach (var document in project.Documents.OrderBy(document => document.FilePath, StringComparer.OrdinalIgnoreCase))
+            var generatedDocuments = await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var document in project.Documents.Concat(generatedDocuments)
+                         .OrderBy(document => document.FilePath, StringComparer.OrdinalIgnoreCase))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);

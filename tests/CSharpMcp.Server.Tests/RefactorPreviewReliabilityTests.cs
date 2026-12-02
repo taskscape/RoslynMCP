@@ -83,6 +83,76 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task SignaturePreviewFlagsAReboundOverloadEvenWhenTheEditCompiles()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public static class Program
+            {
+                public static int Run() => Pick(42);
+                private static int Pick(int value) => 1;
+                private static int Pick(int value, int mode = 1) => 2;
+            }
+            """);
+
+        const string originalTarget = "M:PreviewFixture.Program.Pick(System.Int32)";
+        var result = await PreviewAsync(originalTarget, signature: "(long value)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+        Assert.Equal(1, conflicts.GetProperty("bindingChangeCount").GetInt32());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal(originalTarget, binding.GetProperty("originalTarget").GetString());
+        Assert.Equal("M:PreviewFixture.Program.Pick(System.Int32,System.Int32)", binding.GetProperty("actualTarget").GetString());
+        Assert.Equal(2, await RunPreviewAsync(result));
+    }
+
+    [Fact]
+    public async Task SignaturePreviewChecksCallsOriginallyBoundToSiblingOverloads()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public static class Program
+            {
+                public static int Run() => Pick(42);
+                private static int Pick(long value) => 1;
+                private static int Pick(int value, int mode = 1) => 2;
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Program.Pick(System.Int64)", signature: "(int value)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal("M:PreviewFixture.Program.Pick(System.Int32,System.Int32)", binding.GetProperty("originalTarget").GetString());
+        Assert.Equal("M:PreviewFixture.Program.Pick(System.Int32)", binding.GetProperty("actualTarget").GetString());
+        Assert.Single(result.GetProperty("changes").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task SignaturePreviewReviewsAnIntentionallyDroppedNestedCallOnce()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public static class Program
+            {
+                public static int Run() => Target(Target(42));
+                private static int Target(int value) => 1;
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Program.Target(System.Int32)", signature: "()");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Equal(1, conflicts.GetProperty("removedArgumentReviewCount").GetInt32());
+        Assert.Equal(1, conflicts.GetProperty("manualReviewCount").GetInt32());
+        Assert.Empty(conflicts.GetProperty("bindingChanges").EnumerateArray());
+    }
+
+    [Fact]
     public async Task SignaturePreviewPreservesExpandedParamsAndComposesNestedCalls()
     {
         WriteSource("Program.cs", """

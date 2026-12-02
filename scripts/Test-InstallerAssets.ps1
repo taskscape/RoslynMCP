@@ -47,6 +47,7 @@ if ($parseErrors.Count -gt 0)
 $installerDefinition = Get-Content -LiteralPath (Join-Path $repositoryRoot 'installer\CSharpMCP.iss') -Raw
 $buildHelper = Get-Content -LiteralPath (Join-Path $repositoryRoot 'scripts\Build-Installer.ps1') -Raw
 $registrationHelper = Get-Content -LiteralPath (Join-Path $repositoryRoot 'scripts\Register-CSharpMcpClients.ps1') -Raw
+$registrationCommon = Get-Content -LiteralPath (Join-Path $repositoryRoot 'scripts\CSharpMcpClientRegistration.ps1') -Raw
 $requiredInstallerEvidence = @(
     'PrivilegesRequired=lowest',
     'CSharpMcp.Server.exe',
@@ -60,6 +61,7 @@ $requiredInstallerEvidence = @(
     'ExecAndCaptureOutput',
     'CreateDotNetSdkSelectionDirectory',
     'DotNetHostHasCompatibleSdk',
+    '-DotNetHostPath ""{code:GetDotNetSdkHostPath}""',
     "'--version'",
     'Found .NET SDK compatible with global.json',
     'DownloadDotNetSdkInstaller',
@@ -125,7 +127,7 @@ foreach ($clientName in @('codex', 'claude'))
 
 foreach ($operation in @("@('mcp', 'get', 'csharp_roslyn')", "'mcp', 'add'"))
 {
-    if ($registrationHelper.IndexOf($operation, [StringComparison]::Ordinal) -lt 0)
+    if (($registrationHelper + $registrationCommon).IndexOf($operation, [StringComparison]::Ordinal) -lt 0)
     {
         throw "Registration helper is missing the non-destructive operation '$operation'."
     }
@@ -216,6 +218,25 @@ try
         throw 'An incomplete Claude skill directory was not repaired while preserving unrelated content.'
     }
 
+    $bracketedFixture = Join-Path $temporaryRoot 'Roslyn [local]'
+    $fixtureInstallerDirectory = Join-Path $bracketedFixture 'scripts'
+    $fixtureSkill = Join-Path $bracketedFixture '.agents\skills\fixture-skill'
+    $fixtureReference = Join-Path $fixtureSkill 'references'
+    $null = [System.IO.Directory]::CreateDirectory($fixtureInstallerDirectory)
+    $null = [System.IO.Directory]::CreateDirectory($fixtureReference)
+    Copy-Item -LiteralPath (Join-Path $repositoryRoot 'scripts\Install-RoslynSkills.ps1') -Destination $fixtureInstallerDirectory
+    Set-Content -LiteralPath (Join-Path $fixtureSkill 'SKILL.md') -Value 'fixture skill'
+    Set-Content -LiteralPath (Join-Path $fixtureReference 'reference.txt') -Value 'fixture reference'
+    $bracketedProfile = Join-Path $temporaryRoot 'skills [destination]'
+    $skillSummary = & (Join-Path $fixtureInstallerDirectory 'Install-RoslynSkills.ps1') -Client Codex -UserProfilePath $bracketedProfile -SkipExisting
+    $installedFixture = Join-Path $bracketedProfile '.agents\skills\fixture-skill'
+    if ($skillSummary.Installed -ne 1 -or
+        -not (Test-Path -LiteralPath (Join-Path $installedFixture 'SKILL.md') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $installedFixture 'references\reference.txt') -PathType Leaf))
+    {
+        throw 'A skill source path containing brackets must copy its entry point and supporting files.'
+    }
+
     $fakeLog = Join-Path $temporaryRoot 'client-arguments.log'
     $fakeServerPath = Join-Path $temporaryRoot 'server with spaces.exe'
     Set-Content -LiteralPath $fakeServerPath -Value 'Isolated registration fixture; never executed.'
@@ -226,8 +247,10 @@ if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
   if "%FAKE_MCP_EXISTING%"=="uninstall-retry" goto transient_lookup
   if "%FAKE_MCP_EXISTING%"=="hang" goto hang
-  if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
-  if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
+  if "%FAKE_MCP_EXISTING%"=="argument" goto recovered
+  if "%FAKE_MCP_EXISTING%"=="project" goto recovered
+  if "%FAKE_MCP_EXISTING%"=="changed-args" goto recovered
+  if "%FAKE_MCP_EXISTING%"=="changed-env" goto recovered
   if "%FAKE_MCP_EXISTING%"=="1" goto recovered
   if exist "%FAKE_MCP_LOG%.codex-added" (
     if "%FAKE_MCP_EXISTING%"=="post-add-delayed" goto absent
@@ -240,24 +263,18 @@ echo CODEX %*>>"%FAKE_MCP_LOG%"
 if /I "%2"=="remove" (
   if "%FAKE_MCP_EXISTING%"=="uninstall-retry" if not exist "%FAKE_MCP_LOG%.remove-retry" goto transient_removal
   del "%FAKE_MCP_LOG%.codex-added" 2>nul
+  if exist "%FAKE_MCP_LOG%.codex-all" del "%FAKE_MCP_LOG%.codex-all"
   exit /b 0
 )
 if "%FAKE_MCP_EXISTING%"=="commit-with-error" if not exist "%FAKE_MCP_LOG%.state.json" exit /b 5
 echo added>"%FAKE_MCP_LOG%.codex-added"
+if "%4"=="--env" echo all>"%FAKE_MCP_LOG%.codex-all"
 if "%FAKE_MCP_EXISTING%"=="commit-with-error" exit /b 6
 exit /b 0
 :transient_removal
 echo retry>"%FAKE_MCP_LOG%.remove-retry"
 echo Temporary configuration lock 1>&2
 exit /b 2
-:wrapper_argument
-echo Command: wrapper.cmd
-echo Args: "%FAKE_MCP_SERVER%"
-exit /b 0
-:project_scope
-echo Scope: Project config
-echo Command: %FAKE_MCP_SERVER%
-exit /b 0
 :stale_absent
 echo lag>"%FAKE_MCP_LOG%.codex-lag"
 :absent
@@ -274,7 +291,18 @@ goto lookup_error
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FAKE_MCP_LOG%.wait.ps1"
 exit /b 0
 :recovered
-echo Command: %FAKE_MCP_SERVER%
+if not "%4"=="--json" exit /b 3
+set "command=%FAKE_MCP_SERVER:\=\\%"
+set "args=[]"
+set "env=null"
+set "scope=user"
+if "%FAKE_MCP_EXISTING%"=="argument" set "command=wrapper.cmd"
+if "%FAKE_MCP_EXISTING%"=="project" set "scope=project"
+if "%FAKE_MCP_EXISTING%"=="changed-args" set "args=["--changed"]"
+if exist "%FAKE_MCP_LOG%.codex-all" set "env={"CSHARPMCP_TOOL_GROUPS":"all"}"
+if "%FAKE_MCP_EXISTING%"=="changed-env" set "env={"CSHARPMCP_TOOL_GROUPS":"api"}"
+echo Nonfatal Codex warning 1>&2
+echo {"name":"csharp_roslyn","enabled":true,"scope":"%scope%","transport":{"type":"stdio","command":"%command%","args":%args%,"env":%env%,"env_vars":[],"cwd":null}}
 exit /b 0
 '@
     $fakeClaude = @'
@@ -284,6 +312,8 @@ if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
   if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
   if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
+  if "%FAKE_MCP_EXISTING%"=="changed-args" goto recovered
+  if "%FAKE_MCP_EXISTING%"=="changed-env" goto recovered
   if "%FAKE_MCP_EXISTING%"=="1" goto recovered
   if exist "%FAKE_MCP_LOG%.claude-added" goto recovered
   echo No MCP server found with name: csharp_roslyn 1>&2
@@ -293,9 +323,11 @@ echo CLAUDE %*>>"%FAKE_MCP_LOG%"
 if /I "%2"=="remove" (
   if not "%4 %5"=="--scope user" exit /b 3
   del "%FAKE_MCP_LOG%.claude-added" 2>nul
+  if exist "%FAKE_MCP_LOG%.claude-all" del "%FAKE_MCP_LOG%.claude-all"
   exit /b 0
 )
 echo added>"%FAKE_MCP_LOG%.claude-added"
+if "%7"=="--env" echo all>"%FAKE_MCP_LOG%.claude-all"
 exit /b 0
 :project_scope
 echo Scope: Project config
@@ -314,8 +346,19 @@ if exist "%FAKE_MCP_LOG%.claude-retry" goto recovered
 echo retry>"%FAKE_MCP_LOG%.claude-retry"
 goto lookup_error
 :recovered
-echo Scope: User config ^(available in all your projects^)
-echo Command: %FAKE_MCP_SERVER%
+echo csharp_roslyn:
+echo   Scope: User config ^(available in all your projects^)
+echo   Type: stdio
+echo   Command: %FAKE_MCP_SERVER%
+if "%FAKE_MCP_EXISTING%"=="changed-args" (echo   Args: --changed) else (echo   Args:)
+echo   Environment:
+if "%FAKE_MCP_EXISTING%"=="changed-env" (
+  echo     CSHARPMCP_TOOL_GROUPS=api
+) else (
+  if exist "%FAKE_MCP_LOG%.claude-all" echo     CSHARPMCP_TOOL_GROUPS=all
+)
+echo.
+echo To remove this server, run: claude mcp remove "csharp_roslyn" -s user
 exit /b 0
 '@
     Set-Content -LiteralPath (Join-Path $temporaryRoot 'codex.cmd') -Value ($fakeCodex -replace '\r?\n', "`r`n") -Encoding Ascii
@@ -479,10 +522,39 @@ exit /b 0
         & $unregisterClients -StatePath $initialStatePath
         $env:FAKE_MCP_EXISTING = 'project'
         & $unregisterClients -StatePath $initialStatePath
+
+        $legacyStatePath = Join-Path $temporaryRoot 'legacy-registration-state.json'
+        [pscustomobject]@{
+            ServerPath = $fakeServerPath
+            Registrations = @([pscustomobject]@{ Client = 'Codex'; InstalledByInstaller = $true; Status = 'registered' })
+        } | ConvertTo-Json | Set-Content -LiteralPath $legacyStatePath
+        $env:FAKE_MCP_EXISTING = '1'
+        & $unregisterClients -StatePath $legacyStatePath
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $legacyStatePath
+        $legacyState = Get-Content -LiteralPath $legacyStatePath -Raw | ConvertFrom-Json
+        if ($legacyState.Registrations[0].InstalledByInstaller -or $legacyState.Registrations[0].Details -notlike '*legacy registration*')
+        {
+            throw 'Legacy installer state must preserve the registration without reasserting unverified ownership.'
+        }
+
+        foreach ($mode in @('changed-args', 'changed-env'))
+        {
+            $env:FAKE_MCP_EXISTING = $mode
+            $editedStatePath = Join-Path $temporaryRoot "$mode-state.json"
+            Copy-Item -LiteralPath $initialStatePath -Destination $editedStatePath
+            & $unregisterClients -StatePath $editedStatePath
+            & $registerClients -ServerPath $fakeServerPath -Client Both -StatePath $editedStatePath
+            $editedState = Get-Content -LiteralPath $editedStatePath -Raw | ConvertFrom-Json
+            if (@($editedState.Registrations | Where-Object InstalledByInstaller).Count -ne 0)
+            {
+                throw "Repair must release ownership when client configuration readback reports '$mode'."
+            }
+        }
+
         $removalAttempts = @(Get-Content -LiteralPath $fakeLog | Where-Object { $_ -like '* mcp remove csharp_roslyn*' })
         if ($removalAttempts.Count -ne 0)
         {
-            throw 'Uninstall must preserve a replacement executable, wrapper argument, or project scope.'
+            throw 'Uninstall must preserve modified or unverifiable registrations.'
         }
 
         $env:FAKE_MCP_EXISTING = '1'
@@ -632,6 +704,31 @@ Start-Sleep -Seconds 30
         if (Get-Process -Id $childId -ErrorAction SilentlyContinue)
         {
             throw 'The client process tree was still running after the wrapper reported a timeout.'
+        }
+
+        $sdkHost = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'dotnet\dotnet.exe'
+        if (Test-Path -LiteralPath $sdkHost -PathType Leaf)
+        {
+            $sdkFixtureDirectory = Join-Path $temporaryRoot 'off-path SDK fixture'
+            $sdkFixtureConfig = Join-Path $sdkFixtureDirectory '.config'
+            $null = [System.IO.Directory]::CreateDirectory($sdkFixtureConfig)
+            $sdkFixtureServer = Join-Path $sdkFixtureDirectory 'CSharpMcp.Server.exe'
+            Copy-Item -LiteralPath $fakeServerPath -Destination $sdkFixtureServer
+            Copy-Item -LiteralPath (Join-Path $repositoryRoot 'global.json') -Destination $sdkFixtureDirectory
+            Set-Content -LiteralPath (Join-Path $sdkFixtureConfig 'dotnet-tools.json') -Value '{"version":1,"isRoot":true,"tools":{}}'
+            $env:PATH = "$temporaryRoot;${env:SystemRoot}\system32;$env:SystemRoot"
+            if ($null -ne (Find-ClientCommand -Name 'dotnet'))
+            {
+                throw 'The off-PATH SDK fixture unexpectedly resolves dotnet through command discovery.'
+            }
+            $env:FAKE_MCP_EXISTING = '1'
+            $sdkStatePath = Join-Path $temporaryRoot 'sdk-state.json'
+            & $registerClients -ServerPath $sdkFixtureServer -Client Codex -StatePath $sdkStatePath -RestoreApiCompat -DotNetHostPath $sdkHost
+            $sdkState = Get-Content -LiteralPath $sdkStatePath -Raw | ConvertFrom-Json
+            if (@($sdkState.Registrations | Where-Object { $_.Client -eq 'ApiCompat' -and $_.Status -eq 'restored' }).Count -ne 1)
+            {
+                throw 'The optional tool restore must work with a selected SDK host absent from PATH.'
+            }
         }
     }
     finally

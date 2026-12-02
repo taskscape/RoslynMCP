@@ -111,7 +111,14 @@ foreach ($target in $targets)
 
             # A directory without SKILL.md is not discoverable as an Agent Skill. Populate it while preserving unrelated files.
             New-Item -ItemType Directory -Force -Path $destinationSkill | Out-Null
-            Copy-Item -Path (Join-Path $sourceSkill.FullName '*') -Destination $destinationSkill -Recurse -Force
+            foreach ($child in Get-ChildItem -LiteralPath $sourceSkill.FullName -Force)
+            {
+                Copy-Item -LiteralPath $child.FullName -Destination $destinationSkill -Recurse -Force
+            }
+            if (-not (Test-Path -LiteralPath $destinationEntryPoint -PathType Leaf))
+            {
+                throw "Skill '$destinationSkill' has no SKILL.md after installation."
+            }
             $installedCount++
         }
 

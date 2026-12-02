@@ -895,11 +895,17 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
         }
 
         var result = await analysisService.GetApiCompatibilityAsync(
-            GetProjectPath(), projectName: "Fixture", baselinePath, includeCurrentSurface: false,
+            GetProjectPath(), projectName: "Fixture", baselinePath, includeCurrentSurface: true,
             cursor: null, maxResults: 50, cancellationToken: CancellationToken.None);
         var json = JsonSerializer.Serialize(result);
         Assert.Contains("Microsoft.DotNet.ApiCompat.Tool", json, StringComparison.Ordinal);
         Assert.Contains("\"Compatible\":true", json, StringComparison.Ordinal);
+        using var response = JsonDocument.Parse(json);
+        var data = response.RootElement.GetProperty("Data");
+        Assert.Empty(data.GetProperty("changes").EnumerateArray());
+        Assert.Equal(0, data.GetProperty("counts").GetProperty("breaking").GetInt32());
+        Assert.Contains(data.GetProperty("currentSurface").EnumerateArray(),
+            item => item.GetProperty("Id").GetString()!.EndsWith(".#ctor", StringComparison.Ordinal));
     }
 
     [Fact]

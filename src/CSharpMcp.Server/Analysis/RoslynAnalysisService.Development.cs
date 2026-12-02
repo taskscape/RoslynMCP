@@ -135,6 +135,8 @@ internal sealed partial class RoslynAnalysisService
             .ToArray();
         var limit = BoundLimit(maxResults);
         var results = new List<object>();
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var truncated = false;
         foreach (var reference in candidates)
         {
             var root = await reference.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
@@ -145,23 +147,18 @@ internal sealed partial class RoslynAnalysisService
                 continue;
             }
 
-            var assignment = node.AncestorsAndSelf().OfType<AssignmentExpressionSyntax>().FirstOrDefault();
-            var invocation = node.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
-            var action = assignment?.Kind() switch
-            {
-                Microsoft.CodeAnalysis.CSharp.SyntaxKind.AddAssignmentExpression => "subscribe",
-                Microsoft.CodeAnalysis.CSharp.SyntaxKind.SubtractAssignmentExpression => "unsubscribe",
-                _ when invocation is not null && invocation.Expression.Span.Contains(node.Span) => "raise",
-                _ => "reference"
-            };
+            var (action, handler) = ClassifyEventReference(node, model, reference.Location.SourceSpan, cancellationToken);
             if (requestedActions.Count > 0 && !requestedActions.Contains(action))
             {
                 continue;
             }
 
-            ISymbol? handler = assignment is null
-                ? null
-                : ResolveDelegateTarget(model.GetOperation(assignment.Right, cancellationToken));
+            if (results.Count == limit)
+            {
+                truncated = true;
+                break;
+            }
+
             results.Add(new
             {
                 action,
@@ -170,20 +167,52 @@ internal sealed partial class RoslynAnalysisService
                     : await DescribeSymbolAsync(handler, snapshot.Solution, cancellationToken).ConfigureAwait(false),
                 location = await CreatePositionAsync(reference.Document, reference.Location, cancellationToken).ConfigureAwait(false)
             });
-            if (results.Count >= limit)
-            {
-                break;
-            }
+            Increment(counts, action);
         }
 
         return Wrap(new
         {
             @event = await DescribeSymbolAsync(eventSymbol, snapshot.Solution, cancellationToken).ConfigureAwait(false),
             actions = results,
-            counts = results.GroupBy(item => (string)item.GetType().GetProperty("action")!.GetValue(item)!)
-                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal)
-        }, results.Count, candidates.Length > results.Count, snapshot);
+            counts
+        }, results.Count, truncated, snapshot);
     }
+
+    private static (string Action, ISymbol? Handler) ClassifyEventReference(
+        SyntaxNode node,
+        SemanticModel model,
+        TextSpan reference,
+        CancellationToken cancellationToken)
+    {
+        foreach (var ancestor in node.AncestorsAndSelf().Where(candidate =>
+                     candidate is AssignmentExpressionSyntax or InvocationExpressionSyntax or ConditionalAccessExpressionSyntax))
+        {
+            switch (model.GetOperation(ancestor, cancellationToken))
+            {
+                case IEventAssignmentOperation assignment when IsEventReferenceAt(assignment.EventReference, reference):
+                    return (assignment.Adds ? "subscribe" : "unsubscribe", ResolveDelegateTarget(assignment.HandlerValue));
+                case IInvocationOperation { TargetMethod.MethodKind: MethodKind.DelegateInvoke } invocation
+                    when IsEventReferenceAt(invocation.Instance, reference):
+                case IConditionalAccessOperation
+                {
+                    WhenNotNull: IInvocationOperation { TargetMethod.MethodKind: MethodKind.DelegateInvoke }
+                } conditional when IsEventReferenceAt(conditional.Operation, reference):
+                    return ("raise", null);
+            }
+        }
+
+        return ("reference", null);
+    }
+
+    private static bool IsEventReferenceAt(IOperation? operation, TextSpan reference) => operation switch
+    {
+        IEventReferenceOperation { Syntax: MemberAccessExpressionSyntax member } => member.Name.Span == reference,
+        IEventReferenceOperation { Syntax: MemberBindingExpressionSyntax binding } => binding.Name.Span == reference,
+        IEventReferenceOperation eventReference => eventReference.Syntax.Span == reference,
+        IParenthesizedOperation parenthesized => IsEventReferenceAt(parenthesized.Operand, reference),
+        IConversionOperation conversion => IsEventReferenceAt(conversion.Operand, reference),
+        _ => false
+    };
 
     /// <summary>
     /// Finds symbols decorated with one attribute and reports constructor arguments and named arguments.
@@ -226,8 +255,12 @@ internal sealed partial class RoslynAnalysisService
                 continue;
             }
 
-            var target = FindAttributedSymbol(attribute, model, cancellationToken);
-            if (target is null || kinds.Count > 0 && !kinds.Contains(target.Kind))
+            var boundApplications = FindAttributeApplications(attribute, model, cancellationToken)
+                .Where(application => kinds.Count == 0 || kinds.Contains(application.Target.Kind))
+                .Where(application => application.Data.AttributeClass is { } appliedType &&
+                                      SymbolEqualityComparer.Default.Equals(appliedType.OriginalDefinition, attributeType.OriginalDefinition))
+                .ToArray();
+            if (boundApplications.Length == 0)
             {
                 continue;
             }
@@ -239,13 +272,11 @@ internal sealed partial class RoslynAnalysisService
                 model.GetConstantValue(argument.Expression, cancellationToken) is { HasValue: true } constant
                     ? constant.Value?.ToString()
                     : null)).ToArray() ?? [];
-            var constructor = model.GetSymbolInfo(attribute, cancellationToken).Symbol as IMethodSymbol;
-            applications.Add(new AttributeApplication(
-                target,
-                constructor,
-                arguments,
-                await CreatePositionAsync(location.Document, attribute.GetLocation(), cancellationToken).ConfigureAwait(false),
-                InheritedFrom: null));
+            var position = await CreatePositionAsync(location.Document, attribute.GetLocation(), cancellationToken).ConfigureAwait(false);
+            foreach (var (target, data) in boundApplications)
+            {
+                applications.Add(new AttributeApplication(target, data, arguments, position, InheritedFrom: null));
+            }
         }
 
         var directCount = applications.Count;
@@ -275,7 +306,7 @@ internal sealed partial class RoslynAnalysisService
                         : await CreatePositionAsync(document, sourceLocation, cancellationToken).ConfigureAwait(false);
                     applications.Add(new AttributeApplication(
                         inheritedTarget,
-                        direct.Constructor,
+                        direct.Data,
                         direct.Arguments,
                         position,
                         direct.Target));
@@ -294,9 +325,9 @@ internal sealed partial class RoslynAnalysisService
             results.Add(new
             {
                 target = await DescribeSymbolAsync(application.Target, snapshot.Solution, cancellationToken).ConfigureAwait(false),
-                constructor = application.Constructor is null
-                    ? null
-                    : await DescribeSymbolAsync(application.Constructor, snapshot.Solution, cancellationToken).ConfigureAwait(false),
+                constructor = application.Data.AttributeConstructor is { } constructor
+                    ? await DescribeSymbolAsync(constructor, snapshot.Solution, cancellationToken).ConfigureAwait(false)
+                    : null,
                 application.Arguments,
                 application.Location,
                 inherited = application.InheritedFrom is not null,
@@ -378,9 +409,9 @@ internal sealed partial class RoslynAnalysisService
     /// </summary>
     private static (string? Message, bool IsError) GetObsoleteMigrationKey(AttributeApplication application)
     {
-        var positional = application.Arguments.Where(static argument => argument.Name is null).ToArray();
-        var message = positional.ElementAtOrDefault(0)?.Constant;
-        var isError = bool.TryParse(positional.ElementAtOrDefault(1)?.Constant, out var parsed) && parsed;
+        var arguments = application.Data.ConstructorArguments;
+        var message = arguments.Length > 0 ? arguments[0].Value as string : null;
+        var isError = arguments.Length > 1 && arguments[1].Value is true;
         return (message, isError);
     }
 
@@ -465,11 +496,13 @@ internal sealed partial class RoslynAnalysisService
         var constructors = new List<object>();
         foreach (var constructor in type.InstanceConstructors)
         {
+            var accessibility = GetConstructionAccessibility(constructor, reachabilityCompilation);
             constructors.Add(new
             {
                 symbol = await DescribeSymbolAsync(constructor, snapshot.Solution, cancellationToken).ConfigureAwait(false),
                 constructor.IsImplicitlyDeclared,
-                accessibleFromProject = reachabilityCompilation?.IsSymbolAccessibleWithin(constructor, reachabilityCompilation.Assembly) ?? false,
+                accessibleFromProject = accessibility == "accessible",
+                accessibilityFromProject = accessibility,
                 parameters = constructor.Parameters.Select(DescribeParameter).ToArray()
             });
         }
@@ -479,10 +512,12 @@ internal sealed partial class RoslynAnalysisService
         var factories = new List<object>();
         foreach (var method in factoryMethods.Take(resultLimit))
         {
+            var accessibility = GetConstructionAccessibility(method, reachabilityCompilation);
             factories.Add(new
             {
                 symbol = await DescribeSymbolAsync(method, snapshot.Solution, cancellationToken).ConfigureAwait(false),
-                accessibleFromProject = reachabilityCompilation?.IsSymbolAccessibleWithin(method, reachabilityCompilation.Assembly) ?? false,
+                accessibleFromProject = accessibility == "accessible",
+                accessibilityFromProject = accessibility,
                 parameters = method.Parameters.Select(DescribeParameter).ToArray()
             });
         }
@@ -522,6 +557,31 @@ internal sealed partial class RoslynAnalysisService
             requiredMembers
         }, constructors.Count + factories.Count + registrations.Length + requiredMembers.Length,
             factoryMethods.Count > resultLimit || matchingRegistrations.Count > resultLimit, snapshot);
+    }
+
+    private static string GetConstructionAccessibility(IMethodSymbol method, Compilation? caller)
+    {
+        if (caller is null)
+        {
+            return "unreachable";
+        }
+
+        var definingAssembly = method.ContainingAssembly;
+        var assembly = SymbolEqualityComparer.Default.Equals(caller.Assembly, definingAssembly)
+            ? caller.Assembly
+            : caller.SourceModule.ReferencedAssemblySymbols.FirstOrDefault(candidate => candidate.Identity.Equals(definingAssembly.Identity));
+        if (assembly is null)
+        {
+            return "unreachable";
+        }
+
+        var containingType = assembly.GetTypeByMetadataName(SymbolResolver.GetMetadataName(method.ContainingType)!);
+        var memberId = SymbolResolver.GetStableId(method.OriginalDefinition);
+        var member = containingType?.GetMembers(method.Name).OfType<IMethodSymbol>()
+            .FirstOrDefault(candidate => SymbolResolver.GetStableId(candidate) == memberId);
+        return member is not null && caller.IsSymbolAccessibleWithin(member, caller.Assembly)
+            ? "accessible"
+            : "inaccessible";
     }
 
     private static async Task<IReadOnlyList<IMethodSymbol>> FindFactoryMethodsAsync(
@@ -583,23 +643,53 @@ internal sealed partial class RoslynAnalysisService
         };
     }
 
-    private static ISymbol? FindAttributedSymbol(AttributeSyntax attribute, SemanticModel model, CancellationToken cancellationToken)
+    private static IEnumerable<(ISymbol Target, AttributeData Data)> FindAttributeApplications(
+        AttributeSyntax attribute,
+        SemanticModel model,
+        CancellationToken cancellationToken)
     {
-        for (var node = attribute.Parent?.Parent; node is not null; node = node.Parent)
+        if (attribute.Parent is not AttributeListSyntax { Parent: { } declaration } list)
         {
-            var symbol = model.GetDeclaredSymbol(node, cancellationToken);
-            if (symbol is not null)
-            {
-                return symbol;
-            }
-
-            if (node is CompilationUnitSyntax)
-            {
-                break;
-            }
+            yield break;
         }
 
-        return null;
+        var targetKind = list.Target?.Identifier.ValueText;
+        IEnumerable<ISymbol> declaredSymbols = declaration switch
+        {
+            BaseFieldDeclarationSyntax field => field.Declaration.Variables
+                .Select(variable => model.GetDeclaredSymbol(variable, cancellationToken)).OfType<ISymbol>(),
+            CompilationUnitSyntax when targetKind == "assembly" => [model.Compilation.Assembly],
+            CompilationUnitSyntax when targetKind == "module" => [model.Compilation.SourceModule],
+            AnonymousFunctionExpressionSyntax lambda when model.GetOperation(lambda, cancellationToken) is IAnonymousFunctionOperation function => [function.Symbol],
+            _ when model.GetDeclaredSymbol(declaration, cancellationToken) is { } symbol => [symbol],
+            _ => []
+        };
+        foreach (var declared in declaredSymbols)
+        {
+            var target = targetKind == "field" && declared is IPropertySymbol or IEventSymbol
+                ? declared.ContainingType.GetMembers().OfType<IFieldSymbol>()
+                    .FirstOrDefault(field => SymbolEqualityComparer.Default.Equals(field.AssociatedSymbol, declared))
+                : declared;
+            if (target is null)
+            {
+                continue;
+            }
+
+            var attributes = (targetKind, target) switch
+            {
+                ("return", IMethodSymbol method) => method.GetReturnTypeAttributes(),
+                ("return", INamedTypeSymbol { DelegateInvokeMethod: { } invoke }) => invoke.GetReturnTypeAttributes(),
+                _ => target.GetAttributes()
+            };
+            foreach (var data in attributes)
+            {
+                if (data.ApplicationSyntaxReference is { } syntax &&
+                    syntax.SyntaxTree == attribute.SyntaxTree && syntax.Span == attribute.Span)
+                {
+                    yield return (target, data);
+                }
+            }
+        }
     }
 
     private static bool InheritsFrom(INamedTypeSymbol type, string metadataName)
@@ -782,7 +872,7 @@ internal sealed partial class RoslynAnalysisService
 
     private sealed record AttributeApplication(
         ISymbol Target,
-        IMethodSymbol? Constructor,
+        AttributeData Data,
         IReadOnlyList<AttributeArgumentDescriptor> Arguments,
         SourcePosition? Location,
         ISymbol? InheritedFrom);

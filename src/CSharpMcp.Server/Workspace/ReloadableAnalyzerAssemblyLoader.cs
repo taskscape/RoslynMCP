@@ -12,6 +12,7 @@ namespace CSharpMcp.Workspace;
 internal sealed class ReloadableAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader, IDisposable
 {
     private readonly ConcurrentDictionary<string, byte> dependencyPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, InputFileStamp> dependencyStamps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Lazy<AnalyzerLoadContext>> contexts = new(StringComparer.OrdinalIgnoreCase);
 
     public Solution AttachTo(Solution solution)
@@ -44,8 +45,22 @@ internal sealed class ReloadableAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
     public Assembly LoadFromPath(string fullPath)
     {
         var directory = Path.GetDirectoryName(fullPath)!;
-        var context = contexts.GetOrAdd(directory, path => new Lazy<AnalyzerLoadContext>(() => new AnalyzerLoadContext(path, dependencyPaths)));
+        var context = contexts.GetOrAdd(directory, path => new Lazy<AnalyzerLoadContext>(() => new AnalyzerLoadContext(path, dependencyPaths, dependencyStamps)));
         return context.Value.LoadFile(fullPath);
+    }
+
+    public string? FindChangedDependency(CancellationToken cancellationToken)
+    {
+        foreach (var (path, stamp) in dependencyStamps)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (InputFileStamp.Read(path) != stamp)
+            {
+                return path;
+            }
+        }
+
+        return null;
     }
 
     public void Dispose()
@@ -63,7 +78,8 @@ internal sealed class ReloadableAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
 
     private sealed class AnalyzerLoadContext(
         string directory,
-        ConcurrentDictionary<string, byte> dependencyPaths) : AssemblyLoadContext(isCollectible: true)
+        ConcurrentDictionary<string, byte> dependencyPaths,
+        ConcurrentDictionary<string, InputFileStamp> dependencyStamps) : AssemblyLoadContext(isCollectible: true)
     {
         private readonly object syncRoot = new();
 
@@ -105,6 +121,7 @@ internal sealed class ReloadableAnalyzerAssemblyLoader : IAnalyzerAssemblyLoader
             var culture = assemblyName.CultureName;
             var dependencyDirectory = string.IsNullOrEmpty(culture) ? directory : Path.Combine(directory, culture);
             var localPath = Path.Combine(dependencyDirectory, name + ".dll");
+            dependencyStamps.GetOrAdd(localPath, InputFileStamp.Read);
             if (ReadMatchingName(localPath, assemblyName) is not null)
             {
                 return LoadFile(localPath);

@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
+using CSharpMcp.Infrastructure;
 using CSharpMcp.Tools;
 using ModelContextProtocol;
 using ModelContextProtocol.Client;
@@ -160,6 +162,89 @@ public sealed class McpProtocolIntegrationTests
         Assert.False(architectureResult.IsError ?? false);
         Assert.True(Assert.IsType<JsonElement>(architectureResult.StructuredContent)
             .GetProperty("data").TryGetProperty("violations", out _));
+    }
+
+    [Fact]
+    public async Task DllApiCompatibilityUsesTheSdkHostWhenDotNetIsAbsentFromPath()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        MsBuildBootstrap.Register();
+        var sdkHost = MsBuildBootstrap.GetDotNetHostPath();
+        var sdkRoot = Path.GetDirectoryName(sdkHost)!;
+        var serverExecutable = Path.ChangeExtension(typeof(McpToolResponse).Assembly.Location, ".exe");
+        var testRoot = Directory.CreateTempSubdirectory("CSharpMCP-ApiCompatHost-");
+        try
+        {
+            var project = Path.Combine(testRoot.FullName, "Fixture.csproj");
+            File.WriteAllText(project, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            File.WriteAllText(Path.Combine(testRoot.FullName, "Fixture.cs"), "public sealed class Fixture { }");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            var buildInfo = new ProcessStartInfo(sdkHost)
+            {
+                WorkingDirectory = testRoot.FullName,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            foreach (var argument in new[] { "build", project, "--disable-build-servers", "-p:UseSharedCompilation=false", "--nologo" })
+            {
+                buildInfo.ArgumentList.Add(argument);
+            }
+
+            var (exitCode, output, error) = await CSharpMcp.Analysis.RoslynAnalysisService.RunApiCompatProcessAsync(buildInfo, timeout.Token);
+            Assert.True(exitCode == 0, output + Environment.NewLine + error);
+
+            var systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            var standardError = new ConcurrentQueue<string>();
+            var transport = new StdioClientTransport(new StdioClientTransportOptions
+            {
+                Name = "csharp-roslyn-apicompat-host-test",
+                Command = serverExecutable,
+                WorkingDirectory = testRoot.FullName,
+                EnvironmentVariables = new Dictionary<string, string?>
+                {
+                    ["PATH"] = systemDirectory,
+                    ["DOTNET_ROOT"] = sdkRoot,
+                    ["DOTNET_ROOT_X64"] = sdkRoot,
+                    ["DOTNET_HOST_PATH"] = sdkHost,
+                    ["CSHARPMCP_TOOL_GROUPS"] = "api",
+                    ["CSHARPMCP_LOG_DIRECTORY"] = Path.Combine(testRoot.FullName, "logs")
+                },
+                StandardErrorLines = line => standardError.Enqueue(line),
+                ShutdownTimeout = TimeSpan.FromSeconds(10)
+            });
+
+            await using var client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token);
+            var trust = await client.CallToolAsync("trust_solution", new Dictionary<string, object?>
+            {
+                ["workspacePath"] = project
+            }, cancellationToken: timeout.Token);
+            Assert.False(trust.IsError ?? false);
+
+            var compatibility = await client.CallToolAsync("api_compatibility", new Dictionary<string, object?>
+            {
+                ["workspacePath"] = project,
+                ["baselinePath"] = Path.Combine(testRoot.FullName, "bin", "Debug", "net10.0", "Fixture.dll")
+            }, cancellationToken: timeout.Token);
+            Assert.False(compatibility.IsError ?? false, string.Join(Environment.NewLine, standardError));
+            var official = Assert.IsType<JsonElement>(compatibility.StructuredContent)
+                .GetProperty("data").GetProperty("officialApiCompat");
+            Assert.Equal(0, official.GetProperty("exitCode").GetInt32());
+            Assert.True(official.GetProperty("compatible").GetBoolean());
+        }
+        finally
+        {
+            testRoot.Delete(recursive: true);
+        }
     }
 
     /// <summary>

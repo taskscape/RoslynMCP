@@ -34,16 +34,7 @@ public sealed class RoslynToolReliabilityTests : IDisposable
     public async Task DiagnosticToolsUseAdditionalFilesAndAnalyzerConfiguration()
     {
         var analyzerPath = Path.Combine(root, "PolicyAnalyzer.dll");
-        var references = new[]
-        {
-            typeof(object).Assembly.Location,
-            typeof(ImmutableArray<>).Assembly.Location,
-            typeof(DiagnosticAnalyzer).Assembly.Location,
-            Assembly.Load("System.Runtime").Location
-        }.Distinct(StringComparer.Ordinal).Select(path => MetadataReference.CreateFromFile(path));
-        var analyzerCompilation = CSharpCompilation.Create("PolicyAnalyzer",
-        [
-            CSharpSyntaxTree.ParseText("""
+        EmitAnalyzer(analyzerPath, """
                 using System.Collections.Immutable;
                 using Microsoft.CodeAnalysis;
                 using Microsoft.CodeAnalysis.Diagnostics;
@@ -72,12 +63,7 @@ public sealed class RoslynToolReliabilityTests : IDisposable
                         });
                     }
                 }
-                """)
-        ],
-        references,
-        new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
-        var emitted = analyzerCompilation.Emit(analyzerPath);
-        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+                """);
 
         var project = Write("Fixture.csproj", """
             <Project Sdk="Microsoft.NET.Sdk">
@@ -148,6 +134,53 @@ public sealed class RoslynToolReliabilityTests : IDisposable
         }, cancellationToken: timeout.Token);
         var baseline = Assert.IsType<JsonElement>(baselineResponse.StructuredContent);
         Assert.Equal(1, baseline.GetProperty("data").GetProperty("diagnosticCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task DiagnosticsKeepCompilerAndHealthyAnalyzerResultsWhenDescriptorInitializationFails()
+    {
+        EmitAnalyzer(Path.Combine(root, "MixedAnalyzers.dll"), """
+            using System;
+            using System.Collections.Immutable;
+            using Microsoft.CodeAnalysis;
+            using Microsoft.CodeAnalysis.Diagnostics;
+
+            [DiagnosticAnalyzer(LanguageNames.CSharp)]
+            public sealed class BrokenAnalyzer : DiagnosticAnalyzer
+            {
+                public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
+                    throw new InvalidOperationException("Descriptor initialization failed");
+
+                public override void Initialize(AnalysisContext context) { }
+            }
+
+            [DiagnosticAnalyzer(LanguageNames.CSharp)]
+            public sealed class HealthyAnalyzer : DiagnosticAnalyzer
+            {
+                private static readonly DiagnosticDescriptor Rule =
+                    new("AUDIT002", "Healthy", "Analyzer ran", "Policy", DiagnosticSeverity.Warning, true);
+
+                public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(Rule);
+
+                public override void Initialize(AnalysisContext context) =>
+                    context.RegisterCompilationAction(ctx => ctx.ReportDiagnostic(Diagnostic.Create(Rule, Location.None)));
+            }
+            """);
+        var project = Write("Fixture.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework><EnableNETAnalyzers>false</EnableNETAnalyzers></PropertyGroup>
+              <ItemGroup><Analyzer Include="MixedAnalyzers.dll" /></ItemGroup>
+            </Project>
+            """);
+        Write("Subject.cs", "public class Subject { public void Run() => MissingMethod(); }");
+
+        var result = Serialize(await analysis.GetDiagnosticsAsync(project, null, "warning", true,
+            null, null, false, 50, CancellationToken.None));
+        var diagnostics = result.GetProperty("data").GetProperty("diagnostics").EnumerateArray().ToArray();
+        Assert.Contains(diagnostics, item => item.GetProperty("id").GetString() == "CS0103");
+        Assert.Contains(diagnostics, item => item.GetProperty("id").GetString() == "AUDIT002");
+        Assert.Contains(diagnostics, item => item.GetProperty("id").GetString() == "AD0001" &&
+            item.GetProperty("message").GetString()!.Contains("BrokenAnalyzer", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -514,6 +547,64 @@ public sealed class RoslynToolReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task ApiSurfaceExcludesTypesAndMembersInsideNonPublicContainers()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Fixture;
+            public class Subject
+            {
+                internal class Hidden { public class Leaked { public void Expose() {} } }
+                private class Private { public class AlsoLeaked { } }
+                public class Visible { public void Expose() {} }
+                protected class ForDerived { }
+            }
+            """);
+
+        var result = Serialize(await analysis.GetApiCompatibilityAsync(project, null, null, true, null, 50, CancellationToken.None));
+        var ids = result.GetProperty("data").GetProperty("currentSurface").EnumerateArray()
+            .Select(api => api.GetProperty("id").GetString()!).ToArray();
+        Assert.DoesNotContain(ids, id => id.Contains(".Hidden", StringComparison.Ordinal) ||
+            id.Contains(".Private", StringComparison.Ordinal));
+        Assert.Contains("M:Fixture.Subject.Visible.Expose", ids);
+        Assert.Contains("T:Fixture.Subject.ForDerived", ids);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GeneratorInventoryReportsDiagnosticsFromInputAndTheActualIncrementalGenerator(bool emitOtherRegex)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var validRegex = emitOtherRegex ? "[GeneratedRegex(\"ab+\")] public static partial Regex Valid();" : "";
+        var source = Write("Regexes.cs", $$"""
+            using System.Text.RegularExpressions;
+            public static partial class Regexes
+            {
+                [GeneratedRegex("[")] public static partial Regex Invalid();
+                {{validRegex}}
+            }
+            """);
+
+        var response = Serialize(await analysis.GetSourceGeneratorInventoryAsync(project, null, null, null, false, null, 50,
+            CancellationToken.None));
+        var inventory = Assert.Single(response.GetProperty("data").GetProperty("projects").EnumerateArray());
+        var generators = inventory.GetProperty("generators").EnumerateArray().ToArray();
+        Assert.Contains(generators, generator => generator.GetProperty("type").GetString()!.Contains("RegexGenerator", StringComparison.Ordinal));
+        Assert.DoesNotContain(generators, generator => generator.GetProperty("type").GetString()!.Contains("IncrementalGeneratorWrapper", StringComparison.Ordinal));
+        Assert.True(inventory.GetProperty("generatorDiagnosticsAvailable").GetBoolean());
+        var diagnostic = Assert.Single(inventory.GetProperty("generatorDiagnostics").EnumerateArray(),
+            item => item.GetProperty("id").GetString() == "SYSLIB1042");
+        Assert.Equal("Error", diagnostic.GetProperty("severity").GetString());
+        Assert.Equal(source, diagnostic.GetProperty("location").GetProperty("file").GetString());
+
+        var filtered = Serialize(await analysis.GetSourceGeneratorInventoryAsync(project, null, "RegexGenerator", null, false, null, 50,
+            CancellationToken.None));
+        var filteredProject = Assert.Single(filtered.GetProperty("data").GetProperty("projects").EnumerateArray());
+        Assert.Single(filteredProject.GetProperty("generators").EnumerateArray());
+    }
+
+    [Fact]
     public async Task StackFramesResolveGetterSetterAndExpressionBodiedGetter()
     {
         var project = Write("Fixture.csproj", ProjectXml);
@@ -562,6 +653,21 @@ public sealed class RoslynToolReliabilityTests : IDisposable
     }
 
     private static JsonElement Serialize(object value) => JsonSerializer.SerializeToElement(value, JsonOptions);
+
+    private static void EmitAnalyzer(string analyzerPath, string source)
+    {
+        var references = new[]
+        {
+            typeof(object).Assembly.Location,
+            typeof(ImmutableArray<>).Assembly.Location,
+            typeof(DiagnosticAnalyzer).Assembly.Location,
+            Assembly.Load("System.Runtime").Location
+        }.Distinct(StringComparer.Ordinal).Select(path => MetadataReference.CreateFromFile(path));
+        var compilation = CSharpCompilation.Create(Path.GetFileNameWithoutExtension(analyzerPath),
+            [CSharpSyntaxTree.ParseText(source)], references, new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var emitted = compilation.Emit(analyzerPath);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+    }
 
     private const string ProjectXml = """
         <Project Sdk="Microsoft.NET.Sdk">

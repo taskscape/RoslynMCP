@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CSharpMcp.Infrastructure;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
@@ -42,16 +43,36 @@ internal sealed partial class RoslynAnalysisService
     {
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var projects = SelectProjects(snapshot.Solution, projectName).Where(project => !IsTestProject(project)).ToArray();
-        var current = new List<ApiSurfaceItem>();
-        foreach (var project in projects)
+        List<ApiSurfaceItem> current;
+        IReadOnlyList<ApiSurfaceItem>? baseline = null;
+        OfficialApiCompatResult? officialApiCompat = null;
+        if (!string.IsNullOrWhiteSpace(baselinePath) &&
+            Path.GetExtension(baselinePath).Equals(".dll", StringComparison.OrdinalIgnoreCase))
         {
-            var compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-            if (compilation is null)
+            if (projects.Length != 1)
             {
-                continue;
+                throw new ArgumentException("A DLL baseline requires projectName to select exactly one current project.", nameof(projectName));
             }
 
-            CollectPublicApi(compilation.Assembly.GlobalNamespace, project.Name, sourceOnly: true, current);
+            (officialApiCompat, baseline, current) = await CompareDllApiAsync(
+                projects[0], Path.GetFullPath(baselinePath), maxResults, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            current = [];
+            foreach (var project in projects)
+            {
+                var compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+                if (compilation is not null)
+                {
+                    CollectPublicApi(compilation.Assembly.GlobalNamespace, project.Name, sourceOnly: true, current);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(baselinePath))
+            {
+                baseline = await ReadApiBaselineAsync(baselinePath, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         current = current.DistinctBy(GetApiSurfaceKey)
@@ -59,23 +80,6 @@ internal sealed partial class RoslynAnalysisService
             .ThenBy(item => item.Project, StringComparer.Ordinal)
             .ThenBy(item => item.AssemblyName, StringComparer.Ordinal)
             .ToList();
-        IReadOnlyList<ApiSurfaceItem>? baseline = null;
-        OfficialApiCompatResult? officialApiCompat = null;
-        if (!string.IsNullOrWhiteSpace(baselinePath))
-        {
-            baseline = await ReadApiBaselineAsync(baselinePath, cancellationToken).ConfigureAwait(false);
-            if (Path.GetExtension(baselinePath).Equals(".dll", StringComparison.OrdinalIgnoreCase))
-            {
-                if (projects.Length != 1)
-                {
-                    throw new ArgumentException("A DLL baseline requires projectName to select exactly one current project.", nameof(projectName));
-                }
-
-                officialApiCompat = await RunOfficialApiCompatAsync(
-                    projects[0], Path.GetFullPath(baselinePath), maxResults, cancellationToken).ConfigureAwait(false);
-            }
-        }
-
         var limit = BoundLimit(maxResults);
         var changes = new List<object>();
         if (baseline is not null)
@@ -535,16 +539,20 @@ internal sealed partial class RoslynAnalysisService
 
     private static void CollectPublicApi(INamedTypeSymbol type, string project, bool sourceOnly, ICollection<ApiSurfaceItem> results)
     {
-        if ((!sourceOnly || type.Locations.Any(location => location.IsInSource)) && IsPublicApiAccessibility(type.DeclaredAccessibility))
+        if (!IsPublicApiAccessibility(type.DeclaredAccessibility) ||
+            sourceOnly && !type.Locations.Any(location => location.IsInSource))
         {
-            results.Add(CreateApiItem(type, project));
-            foreach (var member in type.GetMembers().Where(member =>
-                         !member.IsImplicitlyDeclared &&
-                         IsPublicApiAccessibility(member.DeclaredAccessibility) &&
-                         (!sourceOnly || member.Locations.Any(location => location.IsInSource))))
-            {
-                results.Add(CreateApiItem(member, project));
-            }
+            return;
+        }
+
+        results.Add(CreateApiItem(type, project));
+        foreach (var member in type.GetMembers().Where(member =>
+                     member is not INamedTypeSymbol &&
+                     !member.IsImplicitlyDeclared &&
+                     IsPublicApiAccessibility(member.DeclaredAccessibility) &&
+                     (!sourceOnly || member.Locations.Any(location => location.IsInSource))))
+        {
+            results.Add(CreateApiItem(member, project));
         }
 
         foreach (var nested in type.GetTypeMembers())
@@ -659,31 +667,37 @@ internal sealed partial class RoslynAnalysisService
             throw new FileNotFoundException("The API baseline does not exist.", fullPath);
         }
 
-        if (Path.GetExtension(fullPath).Equals(".json", StringComparison.OrdinalIgnoreCase))
-        {
-            await using var stream = File.OpenRead(fullPath);
-            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var element = document.RootElement.ValueKind == JsonValueKind.Array
-                ? document.RootElement
-                : document.RootElement.GetProperty("apis");
-            return element.Deserialize<ApiSurfaceItem[]>(ApiJsonOptions) ?? [];
-        }
-
-        if (!Path.GetExtension(fullPath).Equals(".dll", StringComparison.OrdinalIgnoreCase))
+        if (!Path.GetExtension(fullPath).Equals(".json", StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException("The API baseline must be a .json or .dll file.", nameof(path));
         }
 
-        var reference = MetadataReference.CreateFromFile(fullPath);
-        var compilation = CSharpCompilation.Create("CSharpMcp.ApiBaseline", references: [reference]);
+        await using var stream = File.OpenRead(fullPath);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var element = document.RootElement.ValueKind == JsonValueKind.Array
+            ? document.RootElement
+            : document.RootElement.GetProperty("apis");
+        return element.Deserialize<ApiSurfaceItem[]>(ApiJsonOptions) ?? [];
+    }
+
+    private static async Task<List<ApiSurfaceItem>> ReadAssemblyApiAsync(
+        string assemblyPath,
+        string? projectName,
+        IEnumerable<MetadataReference> dependencies,
+        CancellationToken cancellationToken)
+    {
+        var image = await File.ReadAllBytesAsync(assemblyPath, cancellationToken).ConfigureAwait(false);
+        using var metadata = AssemblyMetadata.CreateFromImage(image);
+        var reference = metadata.GetReference(filePath: assemblyPath);
+        var compilation = CSharpCompilation.Create("CSharpMcp.ApiSurface", references: dependencies.Append(reference));
         if (compilation.GetAssemblyOrModuleSymbol(reference) is not IAssemblySymbol assembly)
         {
-            throw new InvalidOperationException("Roslyn could not read the baseline assembly metadata.");
+            throw new InvalidOperationException($"Roslyn could not read assembly metadata for '{assemblyPath}'.");
         }
 
-        var results = new List<ApiSurfaceItem>();
-        CollectPublicApi(assembly.GlobalNamespace, assembly.Identity.Name, sourceOnly: false, results);
-        return results;
+        var surface = new List<ApiSurfaceItem>();
+        CollectPublicApi(assembly.GlobalNamespace, projectName ?? assembly.Identity.Name, sourceOnly: false, surface);
+        return surface;
     }
 
     private static int AccessibilityRank(string accessibility)
@@ -701,12 +715,17 @@ internal sealed partial class RoslynAnalysisService
     /// <summary>
     /// Emits the selected current project and delegates DLL compatibility policy to Microsoft's ApiCompat tool.
     /// </summary>
-    private static async Task<OfficialApiCompatResult> RunOfficialApiCompatAsync(
+    private static async Task<(OfficialApiCompatResult Official, IReadOnlyList<ApiSurfaceItem> Baseline, List<ApiSurfaceItem> Current)> CompareDllApiAsync(
         Project project,
         string baselinePath,
         int maxResults,
         CancellationToken cancellationToken)
     {
+        if (!File.Exists(baselinePath))
+        {
+            throw new FileNotFoundException("The API baseline does not exist.", baselinePath);
+        }
+
         var compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Project '{project.Name}' did not produce a compilation.");
         var tempDirectory = Path.Combine(Path.GetTempPath(), "CSharpMCP", "ApiCompat", Guid.NewGuid().ToString("N"));
@@ -725,8 +744,11 @@ internal sealed partial class RoslynAnalysisService
                 }
             }
 
+            var baseline = await ReadAssemblyApiAsync(baselinePath, projectName: null, compilation.References, cancellationToken).ConfigureAwait(false);
+            var current = await ReadAssemblyApiAsync(currentAssembly, project.Name, compilation.References, cancellationToken).ConfigureAwait(false);
+
             var manifestRoot = FindToolManifestRoot();
-            var startInfo = new ProcessStartInfo("dotnet")
+            var startInfo = new ProcessStartInfo(MsBuildBootstrap.GetDotNetHostPath())
             {
                 WorkingDirectory = manifestRoot,
                 RedirectStandardOutput = true,
@@ -749,13 +771,13 @@ internal sealed partial class RoslynAnalysisService
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             var limit = BoundLimit(maxResults);
-            return new OfficialApiCompatResult(
+            return (new OfficialApiCompatResult(
                 "Microsoft.DotNet.ApiCompat.Tool",
                 exitCode,
                 exitCode == 0,
                 lines.Length,
                 lines.Take(limit).ToArray(),
-                lines.Length > limit);
+                lines.Length > limit), baseline, current);
         }
         finally
         {

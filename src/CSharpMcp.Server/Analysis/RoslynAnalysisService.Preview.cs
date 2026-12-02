@@ -285,11 +285,11 @@ internal sealed partial class RoslynAnalysisService
             .Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword))
             .Select(parameter => parameter.Identifier.ValueText)
             .ToHashSet(StringComparer.Ordinal);
-        var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureCallSite?>>();
+        var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>>();
 
-        foreach (var relatedMethod in relatedMethods)
+        for (var methodIndex = 0; methodIndex < relatedMethods.Length; methodIndex++)
         {
-            foreach (var syntaxReference in relatedMethod.DeclaringSyntaxReferences)
+            foreach (var syntaxReference in relatedMethods[methodIndex].DeclaringSyntaxReferences)
             {
                 var declaration = await syntaxReference.GetSyntaxAsync(cancellationToken).ConfigureAwait(false);
                 var parameterList = declaration switch
@@ -304,22 +304,29 @@ internal sealed partial class RoslynAnalysisService
                     continue;
                 }
 
-                AddSignatureChange(changesByDocument, document.Id, parameterList.Span, callSite: null);
+                AddSignatureChange(changesByDocument, document.Id, parameterList.Span, new SignatureEdit(methodIndex));
             }
         }
 
         var manualReferences = new HashSet<(DocumentId Document, TextSpan Span)>();
         var removedArguments = new HashSet<(DocumentId Document, TextSpan Span)>();
         var duplicateEditsRemoved = 0;
-        foreach (var relatedMethod in changesByDocument.Count == 0 ? [] : relatedMethods)
+        var trackedMethods = relatedMethods.Concat(relatedMethods
+                .Where(related => related.MethodKind != MethodKind.LocalFunction)
+                .SelectMany(related => related.ContainingType.GetMembers(related.Name).OfType<IMethodSymbol>())
+                .Where(overload => !relatedMethods.Any(related => SignatureMethodsMatch(overload, related))))
+            .Distinct<IMethodSymbol>(SymbolEqualityComparer.Default)
+            .ToArray();
+        foreach (var trackedMethod in changesByDocument.Count == 0 ? [] : trackedMethods)
         {
+            var rewritesReferences = relatedMethods.Any(related => SignatureMethodsMatch(trackedMethod, related));
             var referenceGroups = await SymbolFinder.FindReferencesAsync(
-                relatedMethod,
+                trackedMethod,
                 snapshot.Solution,
                 cancellationToken).ConfigureAwait(false);
             foreach (var reference in referenceGroups
                          .Where(group => group.Definition is IMethodSymbol definition &&
-                                         relatedMethods.Any(related => SignatureMethodsMatch(definition, related)))
+                                          SignatureMethodsMatch(definition, trackedMethod))
                          .SelectMany(group => group.Locations))
             {
                 var root = await reference.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
@@ -327,9 +334,10 @@ internal sealed partial class RoslynAnalysisService
                 var node = root?.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
                 var span = reference.Location.SourceSpan;
                 if (node is null || model is null ||
-                    FindSignatureCallSite(node, span, model, relatedMethods, retainedParameters, cancellationToken) is not { } callSite)
+                    FindSignatureCallSite(node, span, model, trackedMethods, relatedMethods.Length, retainedParameters,
+                        cancellationToken) is not { } callSite)
                 {
-                    if (node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().Any(invocation =>
+                    if (rewritesReferences && node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().Any(invocation =>
                             model?.GetOperation(invocation, cancellationToken) is INameOfOperation) != true)
                     {
                         manualReferences.Add((reference.Document.Id, span));
@@ -343,9 +351,13 @@ internal sealed partial class RoslynAnalysisService
                     removedArguments.Add((reference.Document.Id, removedArgument));
                 }
 
-                if (!AddSignatureChange(changesByDocument, reference.Document.Id, callSite.Span, callSite))
+                if (!AddSignatureChange(changesByDocument, reference.Document.Id, callSite.Span,
+                        new SignatureEdit(callSite.MethodIndex, callSite)))
                 {
-                    duplicateEditsRemoved++;
+                    if (callSite.Rewrite)
+                    {
+                        duplicateEditsRemoved++;
+                    }
                 }
             }
         }
@@ -359,12 +371,21 @@ internal sealed partial class RoslynAnalysisService
                 ?? throw new InvalidOperationException("A signature change no longer has a syntax root.");
             var nodes = replacements.Keys.Select(span => root.FindNode(span, getInnermostNodeForTie: true));
             var changedRoot = root.ReplaceNodes(nodes, (original, rewritten) =>
-                replacements[original.Span] is { } callSite
-                    ? RewriteSignatureArguments((ArgumentListSyntax)rewritten, callSite, newParameterList)
-                    : newParameterList.WithTriviaFrom(rewritten));
+            {
+                var edit = replacements[original.Span];
+                var replacement = edit.CallSite switch
+                {
+                    { Rewrite: true } callSite => RewriteSignatureArguments((ArgumentListSyntax)rewritten, callSite, newParameterList),
+                    null => newParameterList.WithTriviaFrom(rewritten),
+                    _ => rewritten
+                };
+                return replacement.WithAdditionalAnnotations(edit.Annotation);
+            });
             changedSolution = changedSolution.WithDocumentSyntaxRoot(documentId, changedRoot);
         }
 
+        var bindingChanges = await FindSignatureBindingChangesAsync(changedSolution, changesByDocument, trackedMethods,
+            cancellationToken).ConfigureAwait(false);
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changesByDocument.Keys, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
         var affectedProjectIds = changesByDocument.Keys.Select(id => id.ProjectId).ToHashSet();
@@ -388,7 +409,26 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var manualReviewLocations = new List<SourcePosition>();
-        foreach (var (documentId, span) in removedArguments.Concat(manualReferences).Take(MaximumManualSignatureReferences))
+        var bindingReviewLocations = new List<object>();
+        foreach (var change in bindingChanges.Take(MaximumManualSignatureReferences))
+        {
+            var document = snapshot.Solution.GetDocument(change.DocumentId)!;
+            var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
+            var location = await CreatePositionAsync(document, Location.Create(tree!, change.Span), cancellationToken)
+                .ConfigureAwait(false);
+            manualReviewLocations.Add(location);
+            bindingReviewLocations.Add(new
+            {
+                location,
+                originalTarget = SymbolResolver.GetStableId(trackedMethods[change.MethodIndex]),
+                actualTarget = change.ActualTarget is { } actual ? SymbolResolver.GetStableId(actual) : null,
+                status = change.ActualTarget is not null ? "rebound" : "unresolved",
+                candidateReason = change.CandidateReason.ToString()
+            });
+        }
+
+        foreach (var (documentId, span) in removedArguments.Concat(manualReferences)
+                     .Take(MaximumManualSignatureReferences - manualReviewLocations.Count))
         {
             var document = snapshot.Solution.GetDocument(documentId)!;
             var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
@@ -425,9 +465,11 @@ internal sealed partial class RoslynAnalysisService
             {
                 introducedDiagnostics = introduced,
                 manualReviewLocations,
-                manualReviewCount = removedArguments.Count + manualReferences.Count,
+                manualReviewCount = removedArguments.Count + manualReferences.Count + bindingChanges.Count,
                 removedArgumentReviewCount = removedArguments.Count,
-                hasPotentialConflict = removedArguments.Count > 0 || manualReferences.Count > 0 ||
+                bindingChangeCount = bindingChanges.Count,
+                bindingChanges = bindingReviewLocations,
+                hasPotentialConflict = removedArguments.Count > 0 || manualReferences.Count > 0 || bindingChanges.Count > 0 ||
                     introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
             duplicateEditsRemoved,
@@ -467,7 +509,8 @@ internal sealed partial class RoslynAnalysisService
         SyntaxNode node,
         TextSpan referenceSpan,
         SemanticModel model,
-        IReadOnlyList<IMethodSymbol> relatedMethods,
+        IMethodSymbol[] trackedMethods,
+        int editedMethodCount,
         IReadOnlySet<string> retainedParameters,
         CancellationToken cancellationToken)
     {
@@ -493,9 +536,21 @@ internal sealed partial class RoslynAnalysisService
             IObjectCreationOperation creation => (creation.Constructor, creation.Arguments),
             _ => (null, ImmutableArray<IArgumentOperation>.Empty)
         };
-        if (calledMethod is null || !relatedMethods.Any(related => SignatureMethodsMatch(calledMethod, related)))
+        if (calledMethod is null)
         {
             return null;
+        }
+
+        var methodIndex = Array.FindIndex(trackedMethods, tracked => SignatureMethodsMatch(calledMethod, tracked));
+        if (methodIndex < 0)
+        {
+            return null;
+        }
+
+        if (methodIndex >= editedMethodCount)
+        {
+            // Existing calls to sibling overloads can also change target when a signature changes.
+            return new SignatureCallSite(argumentList.Span, methodIndex, false, [], []);
         }
 
         var explicitArguments = boundArguments
@@ -534,13 +589,13 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return new SignatureCallSite(argumentList.Span, bindings, removedArguments);
+        return new SignatureCallSite(argumentList.Span, methodIndex, true, bindings, removedArguments);
     }
 
     private static bool SignatureMethodsMatch(IMethodSymbol candidate, IMethodSymbol related)
     {
         var definition = (candidate.ReducedFrom ?? candidate).OriginalDefinition;
-        var relatedDefinition = related.OriginalDefinition;
+        var relatedDefinition = (related.ReducedFrom ?? related).OriginalDefinition;
         return SymbolEqualityComparer.Default.Equals(definition, relatedDefinition) ||
                (Equals(definition.ContainingAssembly?.Identity, relatedDefinition.ContainingAssembly?.Identity) &&
                 definition.GetDocumentationCommentId() is { } id && id == relatedDefinition.GetDocumentationCommentId());
@@ -634,10 +689,10 @@ internal sealed partial class RoslynAnalysisService
     }
 
     private static bool AddSignatureChange(
-        IDictionary<DocumentId, Dictionary<TextSpan, SignatureCallSite?>> changesByDocument,
+        IDictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>> changesByDocument,
         DocumentId documentId,
         TextSpan span,
-        SignatureCallSite? callSite)
+        SignatureEdit edit)
     {
         if (!changesByDocument.TryGetValue(documentId, out var changes))
         {
@@ -645,7 +700,56 @@ internal sealed partial class RoslynAnalysisService
             changesByDocument[documentId] = changes;
         }
 
-        return changes.TryAdd(span, callSite);
+        return changes.TryAdd(span, edit);
+    }
+
+    private static async Task<IReadOnlyList<SignatureBinding>> FindSignatureBindingChangesAsync(
+        Solution solution,
+        IReadOnlyDictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>> changesByDocument,
+        IReadOnlyList<IMethodSymbol> trackedMethods,
+        CancellationToken cancellationToken)
+    {
+        var declarations = new Dictionary<int, List<IMethodSymbol>>();
+        var bindings = new List<SignatureBinding>();
+        foreach (var (documentId, edits) in changesByDocument)
+        {
+            var document = solution.GetDocument(documentId)!;
+            var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var (span, edit) in edits)
+            {
+                var parent = root?.GetAnnotatedNodes(edit.Annotation).SingleOrDefault()?.Parent;
+                if (edit.CallSite is null)
+                {
+                    if (!declarations.TryGetValue(edit.MethodIndex, out var updatedDeclarations))
+                    {
+                        updatedDeclarations = [];
+                        declarations.Add(edit.MethodIndex, updatedDeclarations);
+                    }
+
+                    if (parent is not null && model?.GetDeclaredSymbol(parent, cancellationToken) is IMethodSymbol declaration)
+                    {
+                        updatedDeclarations.Add(declaration);
+                    }
+                }
+                else
+                {
+                    if (parent is null && edits.Values.Any(other => other.CallSite?.RemovedArgumentsRequiringReview
+                            .Any(removed => removed.Contains(span)) == true))
+                    {
+                        continue;
+                    }
+
+                    var binding = parent is null ? default : model?.GetSymbolInfo(parent, cancellationToken) ?? default;
+                    bindings.Add(new SignatureBinding(documentId, span, edit.MethodIndex, binding.Symbol as IMethodSymbol, binding.CandidateReason));
+                }
+            }
+        }
+
+        return bindings.Where(binding => binding.ActualTarget is not { } target ||
+            (declarations.TryGetValue(binding.MethodIndex, out var updatedDeclarations)
+                ? !updatedDeclarations.Any(declaration => SignatureMethodsMatch(target, declaration))
+                : !SignatureMethodsMatch(target, trackedMethods[binding.MethodIndex]))).ToArray();
     }
 
     private static async Task<RefactorEditPage> CreateRefactorEditPageAsync(
@@ -1256,10 +1360,24 @@ internal sealed partial class RoslynAnalysisService
 
     private sealed record SignatureCallSite(
         TextSpan Span,
+        int MethodIndex,
+        bool Rewrite,
         IReadOnlyList<SignatureArgumentBinding> Bindings,
         IReadOnlyList<TextSpan> RemovedArgumentsRequiringReview);
 
     private sealed record SignatureArgumentBinding(IParameterSymbol Parameter, bool IsExpanded);
+
+    private sealed record SignatureEdit(int MethodIndex, SignatureCallSite? CallSite = null)
+    {
+        public SyntaxAnnotation Annotation { get; } = new();
+    }
+
+    private sealed record SignatureBinding(
+        DocumentId DocumentId,
+        TextSpan Span,
+        int MethodIndex,
+        IMethodSymbol? ActualTarget,
+        CandidateReason CandidateReason);
 
     private sealed record DiagnosticBaseline(
         string Token,

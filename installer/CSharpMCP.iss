@@ -112,6 +112,7 @@ Source: "..\scripts\Install-RoslynSkills.ps1"; DestDir: "{app}\scripts"; Flags: 
 Source: "..\scripts\CSharpMcpClientRegistration.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\Register-CSharpMcpClients.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\Unregister-CSharpMcpClients.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\global.json"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [INI]
@@ -128,7 +129,7 @@ Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Register-CSharpMcpClients.ps1"" -ServerPath ""{app}\server\{#ServerExeName}"" -StatePath ""{app}\config\registration-state.json"" -Client Both -InstallSkills"; StatusMsg: "Installing skills and registering CSharpMCP with Codex and Claude Code..."; Flags: runhidden waituntilterminated; Check: ShouldRunPostInstall and not WizardIsTaskSelected('alltools')
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Register-CSharpMcpClients.ps1"" -ServerPath ""{app}\server\{#ServerExeName}"" -StatePath ""{app}\config\registration-state.json"" -Client Both -InstallSkills -RestoreApiCompat -ToolGroups all"; StatusMsg: "Installing skills and registering the complete CSharpMCP catalog..."; Flags: runhidden waituntilterminated; Check: ShouldRunPostInstall and WizardIsTaskSelected('alltools')
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Register-CSharpMcpClients.ps1"" -ServerPath ""{app}\server\{#ServerExeName}"" -StatePath ""{app}\config\registration-state.json"" -Client Both -InstallSkills -RestoreApiCompat -ToolGroups all -DotNetHostPath ""{code:GetDotNetSdkHostPath}"""; StatusMsg: "Installing skills and registering the complete CSharpMCP catalog..."; Flags: runhidden waituntilterminated; Check: ShouldRunPostInstall and WizardIsTaskSelected('alltools')
 Filename: "{app}\config\registration-state.json"; Description: "View MCP client registration results"; Flags: postinstall shellexec skipifsilent skipifdoesntexist
 
 [UninstallRun]
@@ -144,6 +145,12 @@ Type: dirifempty; Name: "{localappdata}\CSharpMCP"
 [Code]
 var
   DotNetSdkDownloadPage: TDownloadWizardPage;
+  DotNetSdkHostPath: String;
+
+function GetDotNetSdkHostPath(Param: String): String;
+begin
+  Result := DotNetSdkHostPath;
+end;
 
 function CreateDotNetSdkSelectionDirectory(var SelectionDirectory: String): Boolean;
 var
@@ -211,6 +218,7 @@ begin
     end;
 
     Log(Format('Found .NET SDK compatible with global.json through %s.', [DotNetPath]));
+    DotNetSdkHostPath := DotNetPath;
     Result := True;
   except
     Log(Format('Unable to inspect .NET SDKs through %s: %s', [DotNetPath, GetExceptionMessage]));
@@ -223,6 +231,7 @@ var
   SelectionDirectory: String;
 begin
   Result := False;
+  DotNetSdkHostPath := '';
   if not CreateDotNetSdkSelectionDirectory(SelectionDirectory) then
     Exit;
 

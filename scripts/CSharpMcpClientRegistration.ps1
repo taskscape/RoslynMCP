@@ -101,15 +101,17 @@ function Invoke-ClientCommand
         [System.Management.Automation.CommandInfo] $Command,
         [string[]] $Arguments,
         [switch] $UseUserScope,
+        [string] $WorkingDirectory,
         [ValidateRange(1, 2147483647)]
         [int] $TimeoutMilliseconds = 20000
     )
 
-    $workingDirectory = if ($UseUserScope) {
+    $processWorkingDirectory = if ($UseUserScope) {
         # Codex reads project settings from its working directory but writes to user settings.
         # Use the Windows system directory to exclude a calling project's configuration.
         [Environment]::GetFolderPath('System')
     }
+    elseif ($WorkingDirectory) { $WorkingDirectory }
     else { $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path }
 
     # A worker keeps PowerShell's argument handling for native clients and .cmd/.ps1
@@ -129,7 +131,11 @@ try {
     $commandOutput = @(& $invocation.Command @clientArguments 2>&1)
     $commandSucceeded = $?
     $exitCode = if ($commandSucceeded -or $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }
-    foreach ($line in $commandOutput) { [Console]::WriteLine($line.ToString()) }
+    foreach ($line in $commandOutput)
+    {
+        if ($line -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($line.ToString()) }
+        else { [Console]::WriteLine($line.ToString()) }
+    }
     exit $exitCode
 }
 catch {
@@ -142,7 +148,7 @@ catch {
     $shellName = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $shellName))
     $startInfo.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encodedWorker"
-    $startInfo.WorkingDirectory = $workingDirectory
+    $startInfo.WorkingDirectory = $processWorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true
@@ -154,6 +160,7 @@ catch {
     $process = $null
     $job = $null
     $timedOut = $false
+    $stdoutLines = @()
     try
     {
         $job = New-ClientCommandJob
@@ -172,8 +179,8 @@ catch {
         }
         elseif ($standardOutput.Wait(2000) -and $standardError.Wait(2000))
         {
-            $commandOutput = @($standardOutput.Result -split '\r?\n' | Where-Object { $_ -ne '' }) +
-                @($standardError.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+            $stdoutLines = @($standardOutput.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+            $commandOutput = $stdoutLines + @($standardError.Result -split '\r?\n' | Where-Object { $_ -ne '' })
             $exitCode = $process.ExitCode
         }
         else
@@ -201,6 +208,7 @@ catch {
     return [pscustomobject]@{
         ExitCode = $exitCode
         Output = $commandOutput
+        StandardOutput = $stdoutLines
         TimedOut = $timedOut
     }
 }
@@ -254,28 +262,149 @@ function Get-RegistrationRecoveryPath
     return Join-Path $recoveryDirectory "$serverId.json"
 }
 
+function Get-ClientRegistrationArguments
+{
+    param([string] $Client)
+
+    $arguments = @('mcp', 'get', 'csharp_roslyn')
+    if ($Client -eq 'Codex') { $arguments += '--json' }
+    return $arguments
+}
+
+function New-InstallerClientConfiguration
+{
+    param([string] $ServerPath, [string] $ToolGroups)
+
+    $environment = [ordered]@{}
+    if (-not [string]::IsNullOrWhiteSpace($ToolGroups))
+    {
+        $environment['CSHARPMCP_TOOL_GROUPS'] = $ToolGroups
+    }
+    return [pscustomobject]@{
+        Command = $ServerPath
+        Scope = 'user'
+        Arguments = @()
+        Environment = [pscustomobject] $environment
+    }
+}
+
+function Get-InstallerClientConfiguration
+{
+    param([psobject] $Registration)
+
+    if ($null -ne $Registration -and $Registration.PSObject.Properties['ExpectedConfiguration'])
+    {
+        return $Registration.ExpectedConfiguration
+    }
+}
+
+function Get-ClaudeClientConfiguration
+{
+    param([string[]] $Output)
+
+    $commands = @($Output -match '^[ \t]*command:')
+    $scopes = @($Output -match '^[ \t]*scope:')
+    $types = @($Output -match '^[ \t]*type:')
+    $arguments = @($Output -match '^[ \t]*args:')
+    $environments = @($Output -match '^[ \t]*environment:')
+    if ($commands.Count -ne 1 -or $scopes.Count -ne 1 -or $types.Count -ne 1 -or $arguments.Count -ne 1 -or
+        $environments.Count -ne 1 -or $types[0] -notmatch '^[ \t]*type:[ \t]*stdio[ \t]*$' -or
+        $scopes[0] -notmatch '^[ \t]*scope:[ \t]*(?:user|global)(?:[ \t]+config)?(?:[ \t]+\([^)]*\))?[ \t]*$' -or
+        $arguments[0] -notmatch '^[ \t]*args:[ \t]*$' -or
+        $environments[0] -notmatch '^([ \t]*)environment:[ \t]*$')
+    {
+        return
+    }
+
+    $indent = $Matches[1]
+    $environment = [ordered]@{}
+    $index = [Array]::IndexOf($Output, $environments[0]) + 1
+    for (; $index -lt $Output.Count; $index++)
+    {
+        $line = $Output[$index]
+        if ($line -notmatch ('^' + [regex]::Escape($indent) + '[ \t]+')) { break }
+        if ($line -cnotmatch '^[ \t]+([^=\s]+)=(.*)$' -or $environment.Contains($Matches[1])) { return }
+        $environment[$Matches[1]] = $Matches[2]
+    }
+
+    return [pscustomobject]@{
+        Command = ($commands[0] -replace '^[ \t]*command:[ \t]*', '').Trim().Trim('"')
+        Scope = 'user'
+        Arguments = @()
+        Environment = [pscustomobject] $environment
+    }
+}
+
+function Get-CodexClientConfiguration
+{
+    param([string[]] $Output)
+
+    try { $configuration = ($Output -join "`n") | ConvertFrom-Json -ErrorAction Stop }
+    catch { return }
+    if ($null -eq $configuration -or -not $configuration.PSObject.Properties['transport'] -or
+        -not $configuration.PSObject.Properties['enabled'] -or -not $configuration.enabled)
+    {
+        return
+    }
+
+    $transport = $configuration.transport
+    if ($null -eq $transport -or -not $transport.PSObject.Properties['type'] -or $transport.type -cne 'stdio' -or
+        -not $transport.PSObject.Properties['command'] -or -not $transport.PSObject.Properties['args'] -or
+        -not $transport.PSObject.Properties['env'] -or
+        ($configuration.PSObject.Properties['scope'] -and $configuration.scope -ne 'user'))
+    {
+        return
+    }
+
+    # Keep registrations that were disabled, scoped, or customized after setup.
+    foreach ($key in @('enabled_tools', 'disabled_tools', 'startup_timeout_sec', 'tool_timeout_sec', 'disabled_reason'))
+    {
+        if ($configuration.PSObject.Properties[$key] -and $null -ne $configuration.$key) { return }
+    }
+    if (($transport.PSObject.Properties['cwd'] -and $null -ne $transport.cwd) -or
+        ($transport.PSObject.Properties['env_vars'] -and @($transport.env_vars).Count -gt 0))
+    {
+        return
+    }
+
+    return [pscustomobject]@{
+        Command = $transport.command
+        Scope = 'user' # The lookup runs outside any project, in the system directory.
+        Arguments = $transport.args
+        Environment = $transport.env
+    }
+}
+
 function Test-InstalledServerRegistration
 {
     param(
         [string[]] $Output,
-        [string] $ServerPath,
+        [psobject] $ExpectedConfiguration,
         [string] $Client
     )
 
-    $path = [regex]::Escape($ServerPath)
-    $commandFields = @($Output -match '^[ \t]*command:')
-    if ($commandFields.Count -ne 1 -or $commandFields[0] -notmatch ('^[ \t]*command:[ \t]*(?:"' + $path + '"|' + $path + ')[ \t]*$'))
+    if ($null -eq $ExpectedConfiguration) { return $false }
+    $current = if ($Client -eq 'Codex') { Get-CodexClientConfiguration -Output $Output }
+        else { Get-ClaudeClientConfiguration -Output $Output }
+    if ($null -eq $current -or $current.Command -ine $ExpectedConfiguration.Command -or
+        $current.Scope -ne $ExpectedConfiguration.Scope -or @($current.Arguments).Count -ne 0)
     {
         return $false
     }
 
-    $scopeFields = @($Output -match '^[ \t]*scope:')
-    if ($Client -eq 'Codex' -and $scopeFields.Count -eq 0)
+    $currentEnvironment = if ($null -ne $current.Environment) { $current.Environment.PSObject.Properties }
+    $expectedEnvironment = $ExpectedConfiguration.Environment.PSObject.Properties
+    if (@($expectedEnvironment).Count -ne @($currentEnvironment | Where-Object { $null -ne $_ }).Count)
     {
-        return $true
+        return $false
     }
 
-    return $scopeFields.Count -eq 1 -and $scopeFields[0] -match '^[ \t]*scope:[ \t]*(?:user|global)(?:[ \t]+config)?(?:[ \t]+\([^)]*\))?[ \t]*$'
+    foreach ($entry in $expectedEnvironment)
+    {
+        $actual = $current.Environment.PSObject.Properties[$entry.Name]
+        if ($null -eq $actual -or $actual.Name -cne $entry.Name -or $actual.Value -cne $entry.Value) { return $false }
+    }
+    return $true
 }
 
 function Test-PendingClientRegistration

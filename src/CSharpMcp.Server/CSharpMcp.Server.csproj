@@ -8,7 +8,8 @@
   <ItemGroup>
     <PackageReference Include="ModelContextProtocol" />
     <PackageReference Include="Microsoft.Build.Locator" />
-    <!-- MSBuildLocator must supply this assembly from the selected SDK, not copy a NuGet runtime beside the server. -->
+    <!-- MSBuildLocator supplies these assemblies from the selected SDK. -->
+    <PackageReference Include="Microsoft.Build" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="Microsoft.Build.Framework" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" />
     <!-- Roslyn's features layer supplies the authoritative solution-wide Renamer implementation. -->
