@@ -36,7 +36,10 @@ public sealed class ApiCompatProcessReliabilityTests
                 $ErrorActionPreference = 'Stop'
                 $inputFile = [IO.File]::Open($env:CSHARPMCP_TEST_INPUT, 'Open', 'Read', 'None')
                 try {
-                    [IO.File]::WriteAllText($env:CSHARPMCP_TEST_MARKER, [string] $PID)
+                    # Publish readiness only after closing the marker's write handle.
+                    $pendingMarker = "$env:CSHARPMCP_TEST_MARKER.tmp"
+                    [IO.File]::WriteAllText($pendingMarker, [string] $PID)
+                    [IO.File]::Move($pendingMarker, $env:CSHARPMCP_TEST_MARKER)
                     Start-Sleep -Seconds 30
                 } finally {
                     $inputFile.Dispose()
@@ -53,23 +56,25 @@ public sealed class ApiCompatProcessReliabilityTests
                 startInfo.ArgumentList.Add(argument);
             }
 
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+            using var readyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var cancellation = new CancellationTokenSource();
             var invocation = RoslynAnalysisService.RunApiCompatProcessAsync(startInfo, cancellation.Token);
+            Process? child = null;
             try
             {
                 int processId;
                 while (!File.Exists(childMarker) ||
                        !int.TryParse(File.ReadAllText(childMarker), CultureInfo.InvariantCulture, out processId))
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
+                    await Task.Delay(TimeSpan.FromMilliseconds(50), readyTimeout.Token);
                 }
 
-                using var child = Process.GetProcessById(processId);
+                child = Process.GetProcessById(processId);
                 Assert.False(child.HasExited);
                 cancellation.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invocation.WaitAsync(TimeSpan.FromSeconds(8)));
-                await child.WaitForExitAsync(timeout.Token);
+                using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                await child.WaitForExitAsync(exitTimeout.Token);
                 using var input = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.None);
                 Assert.True(input.CanRead);
             }
@@ -83,6 +88,19 @@ public sealed class ApiCompatProcessReliabilityTests
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
                 {
                     // Await cancellation before deleting the file the fixture had open.
+                }
+                finally
+                {
+                    using (child)
+                    {
+                        if (child is { HasExited: false })
+                        {
+                            // A failing assertion must still release the fixture's file lock.
+                            child.Kill();
+                            using var cleanupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                            await child.WaitForExitAsync(cleanupTimeout.Token);
+                        }
+                    }
                 }
             }
         }
