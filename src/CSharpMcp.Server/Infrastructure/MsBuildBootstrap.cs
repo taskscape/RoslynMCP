@@ -23,7 +23,15 @@ internal static class MsBuildBootstrap
         {
             if (!MSBuildLocator.IsRegistered)
             {
-                RegisteredInstance = MSBuildLocator.RegisterDefaults();
+                var options = new VisualStudioInstanceQueryOptions
+                {
+                    DiscoveryTypes = VisualStudioInstanceQueryOptions.Default.DiscoveryTypes,
+                    WorkingDirectory = AppContext.BaseDirectory
+                };
+                var instance = MSBuildLocator.QueryVisualStudioInstances(options).FirstOrDefault()
+                    ?? throw new InvalidOperationException("No compatible .NET SDK was found for CSharpMCP.");
+                MSBuildLocator.RegisterInstance(instance);
+                RegisteredInstance = instance;
             }
         }
     }

@@ -7,10 +7,11 @@ $ErrorActionPreference = 'Stop'
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $versionPath = Join-Path $repositoryRoot 'VERSION'
 $workflowPath = Join-Path $repositoryRoot '.github\workflows\publish-installer.yml'
+$publishScriptPath = Join-Path $PSScriptRoot 'Publish-InstallerRelease.ps1'
 $buildScriptPath = Join-Path $repositoryRoot 'scripts\Build-Installer.ps1'
 $packageTestPath = Join-Path $repositoryRoot 'scripts\Test-InstallerPackage.ps1'
 
-foreach ($requiredPath in @($versionPath, $workflowPath, $buildScriptPath, $packageTestPath))
+foreach ($requiredPath in @($versionPath, $workflowPath, $publishScriptPath, $buildScriptPath, $packageTestPath))
 {
     if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf))
     {
@@ -36,13 +37,9 @@ $requiredWorkflowEvidence = @(
     'global-json-file: global.json',
     './scripts/Build-Installer.ps1 -Version',
     'Get-FileHash',
-    'gh release create',
-    'gh release upload',
-    'gh release edit',
-    '$tagExists = $LASTEXITCODE -eq 0',
-    'Write-Host "Release state for ${env:RELEASE_TAG}: $state"',
-    '$global:LASTEXITCODE = 0',
-    'CSharpMCP-${{ steps.version.outputs.version }}-win-x64-Setup.exe.sha256'
+    './scripts/Publish-InstallerRelease.ps1 -Operation Determine',
+    './scripts/Publish-InstallerRelease.ps1 -Operation Publish',
+    './scripts/Publish-InstallerRelease.ps1 -Operation RepairChecksum'
 )
 
 foreach ($evidence in $requiredWorkflowEvidence)
@@ -65,4 +62,183 @@ if ($packageTest.IndexOf("Join-Path `$repositoryRoot 'VERSION'", [StringComparis
     throw 'Test-InstallerPackage.ps1 does not derive its default artifact name from VERSION.'
 }
 
-Write-Host "Validated main-branch release publishing for CSharpMCP $version."
+$tag = "v$version"
+$revision = '01a4b854bf103f005bf7ff5f15a0d03848872904'
+$installerName = "CSharpMCP-$version-win-x64-Setup.exe"
+$checksumName = "$installerName.sha256"
+$fixture = @{
+    Release = $null
+    TagCommit = $null
+    UploadResult = 'complete'
+    LastManifest = ''
+    Calls = [System.Collections.Generic.List[string]]::new()
+}
+
+function git
+{
+    $global:LASTEXITCODE = 0
+    switch ($args[0])
+    {
+        'show-ref' {
+            if ($args[3] -cne "refs/tags/$tag") { throw 'The tag lookup must use a full ref.' }
+            if ($null -eq $fixture.TagCommit) { $global:LASTEXITCODE = 1 }
+        }
+        'rev-parse' {
+            if ($args[2] -cne "refs/tags/${tag}^{commit}") { throw 'The tag must be peeled to a commit.' }
+            return $fixture.TagCommit
+        }
+        default { throw "Unexpected git call: $args" }
+    }
+}
+
+function gh
+{
+    if ($args[0] -ne 'release' -or $args[2] -ne $tag -or $args[-1] -ne 'fixture/local')
+    {
+        throw "Unexpected gh call: $args"
+    }
+    $global:LASTEXITCODE = 0
+    $operation = $args[1]
+    $fixture.Calls.Add($operation)
+    switch ($operation)
+    {
+        'view' {
+            if ($null -eq $fixture.Release)
+            {
+                $global:LASTEXITCODE = 1
+                return 'release not found'
+            }
+            return $fixture.Release | ConvertTo-Json -Depth 5 -Compress
+        }
+        'create' {
+            $fixture.Release = [pscustomobject]@{
+                isDraft = $true
+                targetCommitish = $revision
+                assets = @()
+            }
+        }
+        'upload' {
+            foreach ($path in @($args[3..($args.Count - 1)] | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }))
+            {
+                $file = Get-Item -LiteralPath $path
+                if ($file.Name -ceq $checksumName)
+                {
+                    if ($fixture.UploadResult -eq 'fail-checksum')
+                    {
+                        $global:LASTEXITCODE = 1
+                        return 'checksum upload failed'
+                    }
+                    if ($fixture.UploadResult -eq 'missing-checksum') { continue }
+                    $fixture.LastManifest = Get-Content -LiteralPath $file.FullName -Raw
+                }
+                $asset = [pscustomobject]@{
+                    name = $file.Name
+                    state = 'uploaded'
+                    size = $file.Length
+                    digest = "sha256:$((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant())"
+                }
+                $fixture.Release.assets = @($fixture.Release.assets | Where-Object name -cne $file.Name) + $asset
+            }
+        }
+        'edit' {
+            if ('--draft=false' -notin $args) { throw 'Expected to publish the prepared draft.' }
+            $fixture.Release.isDraft = $false
+        }
+        default { throw "Unexpected gh release operation: $operation" }
+    }
+}
+
+function Assert-Failure
+{
+    param([scriptblock] $Action, [string] $ExpectedMessage)
+
+    try { & $Action }
+    catch
+    {
+        if ($_.Exception.Message -like "*$ExpectedMessage*") { return }
+        throw
+    }
+    throw "Expected a failure containing '$ExpectedMessage'."
+}
+
+$options = @{ Tag = $tag; Repository = 'fixture/local'; Revision = $revision }
+if ((& $publishScriptPath -Operation Determine @options) -ne 'create')
+{
+    throw 'A missing release must start draft creation.'
+}
+
+$fixture.Release = [pscustomobject]@{
+    isDraft = $true
+    targetCommitish = 'main'
+    assets = @()
+}
+$fixture.TagCommit = $revision
+if ((& $publishScriptPath -Operation Determine @options) -ne 'resume')
+{
+    throw 'The matching peeled tag should allow a draft with branch metadata to resume.'
+}
+$fixture.TagCommit = 'another-revision'
+Assert-Failure { & $publishScriptPath -Operation Determine @options } 'instead of release revision'
+$fixture.TagCommit = $null
+Assert-Failure { & $publishScriptPath -Operation Determine @options } 'targets main'
+if (-not $fixture.Release.isDraft -or 'edit' -in $fixture.Calls)
+{
+    throw 'A draft with a mismatched tag or target must remain private.'
+}
+
+$temporaryDirectory = [System.IO.Directory]::CreateDirectory((Join-Path ([System.IO.Path]::GetTempPath()) "CSharpMCP-ReleaseTest-$([guid]::NewGuid().ToString('N'))"))
+$installer = Join-Path $temporaryDirectory.FullName $installerName
+$checksum = Join-Path $temporaryDirectory.FullName $checksumName
+try
+{
+    'installer fixture payload' | Set-Content -LiteralPath $installer
+    $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $installerName" | Set-Content -LiteralPath $checksum -Encoding ascii
+    $fixture.TagCommit = $revision
+    $fixture.UploadResult = 'fail-checksum'
+    Assert-Failure { & $publishScriptPath -Operation Publish @options -Installer $installer -Checksum $checksum } 'checksum upload failed'
+    if (-not $fixture.Release.isDraft -or 'edit' -in $fixture.Calls -or $fixture.Release.assets.Count -ne 1)
+    {
+        throw 'A partial upload must leave the release private and resumable.'
+    }
+
+    $fixture.UploadResult = 'missing-checksum'
+    Assert-Failure { & $publishScriptPath -Operation Publish @options -Installer $installer -Checksum $checksum } 'missing a complete upload'
+    if (-not $fixture.Release.isDraft -or 'edit' -in $fixture.Calls)
+    {
+        throw 'An incomplete draft must not be published even when upload exits successfully.'
+    }
+
+    $fixture.UploadResult = 'complete'
+    & $publishScriptPath -Operation Publish @options -Installer $installer -Checksum $checksum
+    if ($fixture.Release.isDraft -or (& $publishScriptPath -Operation Determine @options) -ne 'skip')
+    {
+        throw 'A successfully verified release must be published once and skipped on the next run.'
+    }
+
+    $installerAsset = $fixture.Release.assets[0]
+    $fixture.Release.assets = @($installerAsset)
+    if ((& $publishScriptPath -Operation Determine @options) -ne 'repair-checksum')
+    {
+        throw 'A missing checksum on a published installer must return the repair state.'
+    }
+    & $publishScriptPath -Operation RepairChecksum @options
+    if ((& $publishScriptPath -Operation Determine @options) -ne 'skip' -or
+        $fixture.LastManifest.Trim() -cne "$hash  $installerName" -or
+        -not [object]::ReferenceEquals($installerAsset, $fixture.Release.assets[0]) -or
+        @($fixture.Calls | Where-Object { $_ -eq 'edit' }).Count -ne 1)
+    {
+        throw 'Repair must upload only a matching checksum and leave the published installer in place.'
+    }
+
+    $fixture.Release.assets = @()
+    Assert-Failure { & $publishScriptPath -Operation Determine @options } 'Restore its original verified installer'
+}
+finally
+{
+    [System.IO.File]::Delete($checksum)
+    [System.IO.File]::Delete($installer)
+    $temporaryDirectory.Delete()
+}
+
+Write-Host "Validated draft recovery, partial uploads, checksum repair, and main-branch release publishing for CSharpMCP $version."

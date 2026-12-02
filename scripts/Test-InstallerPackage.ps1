@@ -47,6 +47,7 @@ try
         'server\.config\dotnet-tools.json',
         'config\installation.ini',
         'scripts\Install-RoslynSkills.ps1',
+        'scripts\CSharpMcpClientRegistration.ps1',
         'scripts\Register-CSharpMcpClients.ps1',
         'scripts\Unregister-CSharpMcpClients.ps1',
         'README.md'

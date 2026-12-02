@@ -35,7 +35,7 @@ internal sealed record MemberSurfaceDataSchema(JsonElement Type, string Mode, st
 
 internal sealed record InheritanceDataSchema(JsonElement Root, string Direction, int MaxDepth, IReadOnlyList<JsonElement> Edges);
 
-internal sealed record RefactorPreviewDataSchema(string RefactorKind, JsonElement Symbol, int ChangedDocuments, int TotalChanges, int PageOffset, IReadOnlyList<JsonElement> Changes, IReadOnlyList<JsonElement> Documents, JsonElement Freshness, JsonElement Conflicts, bool AppliedToDisk, string? NextCursor = null);
+internal sealed record RefactorPreviewDataSchema(string RefactorKind, JsonElement Symbol, int ChangedDocuments, int TotalChanges, int PageOffset, IReadOnlyList<JsonElement> Changes, IReadOnlyList<JsonElement> Documents, JsonElement Freshness, JsonElement Conflicts, bool AppliedToDisk, string? NextCursor = null, int? OmittedOversizedEdits = null);
 
 internal sealed record DiagnosticsDeltaDataSchema(string BaselineToken, DateTimeOffset CapturedAt, JsonElement Counts, int? DiagnosticCount = null, IReadOnlyList<JsonElement>? Introduced = null, IReadOnlyList<JsonElement>? Resolved = null);
 

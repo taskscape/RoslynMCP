@@ -10,6 +10,7 @@ $requiredFiles = @(
     'scripts\Build-Installer.ps1',
     'scripts\Test-InstallerPackage.ps1',
     'scripts\Install-RoslynSkills.ps1',
+    'scripts\CSharpMcpClientRegistration.ps1',
     'scripts\Register-CSharpMcpClients.ps1',
     'scripts\Unregister-CSharpMcpClients.ps1'
 )
@@ -50,6 +51,7 @@ $requiredInstallerEvidence = @(
     'PrivilegesRequired=lowest',
     'CSharpMcp.Server.exe',
     '..\.agents\skills\*',
+    'CSharpMcpClientRegistration.ps1',
     'Register-CSharpMcpClients.ps1',
     '[UninstallRun]',
     'SKIPPOSTINSTALL',
@@ -198,20 +200,36 @@ try
 if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="error" goto lookup_error
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
-  if "%FAKE_MCP_EXISTING%"=="1" (
-    echo Command: %FAKE_MCP_SERVER%
-    exit /b 0
-  )
+  if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
+  if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
+  if "%FAKE_MCP_EXISTING%"=="1" goto recovered
   if exist "%FAKE_MCP_LOG%.codex-added" (
-    echo Command: %FAKE_MCP_SERVER%
-    exit /b 0
+    if "%FAKE_MCP_EXISTING%"=="post-add-delayed" goto absent
+    if "%FAKE_MCP_EXISTING%"=="post-add-once" if not exist "%FAKE_MCP_LOG%.codex-lag" goto stale_absent
+    goto recovered
   )
-  echo Error: No MCP server named 'csharp_roslyn' found. 1>&2
-  exit /b 1
+  goto absent
 )
 echo CODEX %*>>"%FAKE_MCP_LOG%"
+if /I "%2"=="remove" (
+  del "%FAKE_MCP_LOG%.codex-added" 2>nul
+  exit /b 0
+)
 echo added>"%FAKE_MCP_LOG%.codex-added"
 exit /b 0
+:wrapper_argument
+echo Command: wrapper.cmd
+echo Args: "%FAKE_MCP_SERVER%"
+exit /b 0
+:project_scope
+echo Scope: Project config
+echo Command: %FAKE_MCP_SERVER%
+exit /b 0
+:stale_absent
+echo lag>"%FAKE_MCP_LOG%.codex-lag"
+:absent
+echo Error: No MCP server named 'csharp_roslyn' found. 1>&2
+exit /b 1
 :lookup_error
 echo Temporary configuration lock 1>&2
 exit /b 2
@@ -228,19 +246,29 @@ exit /b 0
 if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="error" goto lookup_error
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
-  if "%FAKE_MCP_EXISTING%"=="1" (
-    echo Command: %FAKE_MCP_SERVER%
-    exit /b 0
-  )
-  if exist "%FAKE_MCP_LOG%.claude-added" (
-    echo Command: %FAKE_MCP_SERVER%
-    exit /b 0
-  )
+  if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
+  if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
+  if "%FAKE_MCP_EXISTING%"=="1" goto recovered
+  if exist "%FAKE_MCP_LOG%.claude-added" goto recovered
   echo No MCP server found with name: csharp_roslyn 1>&2
   exit /b 1
 )
 echo CLAUDE %*>>"%FAKE_MCP_LOG%"
+if /I "%2"=="remove" (
+  if not "%4 %5"=="--scope user" exit /b 3
+  del "%FAKE_MCP_LOG%.claude-added" 2>nul
+  exit /b 0
+)
 echo added>"%FAKE_MCP_LOG%.claude-added"
+exit /b 0
+:project_scope
+echo Scope: Project config
+echo Command: %FAKE_MCP_SERVER%
+exit /b 0
+:wrapper_argument
+echo Scope: User config
+echo Command: wrapper.cmd
+echo Args: "%FAKE_MCP_SERVER%"
 exit /b 0
 :lookup_error
 echo Temporary configuration lock 1>&2
@@ -250,6 +278,7 @@ if exist "%FAKE_MCP_LOG%.claude-retry" goto recovered
 echo retry>"%FAKE_MCP_LOG%.claude-retry"
 goto lookup_error
 :recovered
+echo Scope: User config ^(available in all your projects^)
 echo Command: %FAKE_MCP_SERVER%
 exit /b 0
 '@
@@ -266,6 +295,16 @@ exit /b 0
         $env:FAKE_MCP_LOG = $fakeLog
         $env:FAKE_MCP_EXISTING = '0'
         $env:FAKE_MCP_SERVER = $fakeServerPath
+        $dryRunStatePath = Join-Path $temporaryRoot 'dry-run-state.json'
+        $dryRun = & (Join-Path $repositoryRoot 'scripts\Register-CSharpMcpClients.ps1') `
+            -ServerPath $fakeServerPath -Client Both -InstallSkills -SkillsUserProfilePath $skillsProfile `
+            -StatePath $dryRunStatePath -WhatIf 6>&1
+        if (($dryRun -join [Environment]::NewLine) -notmatch 'Skills: planned' -or
+            (Test-Path -LiteralPath $dryRunStatePath))
+        {
+            throw 'The registration dry run did not report planned skill installation without writing state.'
+        }
+
         & (Join-Path $repositoryRoot 'scripts\Register-CSharpMcpClients.ps1') `
             -ServerPath $fakeServerPath `
             -Client Both `
@@ -382,6 +421,74 @@ exit /b 0
             @($verificationState.Registrations | Where-Object InstalledByInstaller).Count -ne 0)
         {
             throw 'Successful add commands must not claim ownership of an unverified server command.'
+        }
+
+        $registerClients = Join-Path $repositoryRoot 'scripts\Register-CSharpMcpClients.ps1'
+        $unregisterClients = Join-Path $repositoryRoot 'scripts\Unregister-CSharpMcpClients.ps1'
+        $initialStatePath = Join-Path $temporaryRoot 'registration-state.json'
+        $env:FAKE_MCP_LOG = $fakeLog
+        $env:FAKE_MCP_SERVER = $fakeServerPath
+        $env:FAKE_MCP_EXISTING = '1'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $initialStatePath
+        $repairedState = Get-Content -LiteralPath $initialStatePath -Raw | ConvertFrom-Json
+        if (@($repairedState.Registrations | Where-Object InstalledByInstaller).Count -ne 2)
+        {
+            throw 'A Codex-only repair must preserve prior Claude ownership.'
+        }
+
+        $env:FAKE_MCP_SERVER = "$fakeServerPath.wrapper.cmd"
+        & $unregisterClients -StatePath $initialStatePath
+        $env:FAKE_MCP_EXISTING = 'argument'
+        $env:FAKE_MCP_SERVER = $fakeServerPath
+        & $unregisterClients -StatePath $initialStatePath
+        $env:FAKE_MCP_EXISTING = 'project'
+        & $unregisterClients -StatePath $initialStatePath
+        $removalAttempts = @(Get-Content -LiteralPath $fakeLog | Where-Object { $_ -like '* mcp remove csharp_roslyn*' })
+        if ($removalAttempts.Count -ne 0)
+        {
+            throw 'Uninstall must preserve a replacement executable, wrapper argument, or project scope.'
+        }
+
+        $env:FAKE_MCP_EXISTING = '1'
+        & $unregisterClients -StatePath $initialStatePath
+        $removed = @(Get-Content -LiteralPath $fakeLog | Where-Object { $_ -like '* mcp remove csharp_roslyn*' })
+        if ($removed.Count -ne 2 -or 'CODEX mcp remove csharp_roslyn' -notin $removed -or
+            'CLAUDE mcp remove csharp_roslyn --scope user' -notin $removed)
+        {
+            throw 'Uninstall must remove both verified registrations in user scope.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'post-add-once.log'
+        $env:FAKE_MCP_EXISTING = 'post-add-once'
+        $staleLookupStatePath = Join-Path $temporaryRoot 'stale-lookup-state.json'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $staleLookupStatePath
+        $staleLookupState = Get-Content -LiteralPath $staleLookupStatePath -Raw | ConvertFrom-Json
+        if (-not $staleLookupState.Registrations[0].InstalledByInstaller -or $staleLookupState.Diagnostics.Count -ne 2)
+        {
+            throw 'An absent first read-back must be retried after a successful add.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'post-add-delayed.log'
+        $env:FAKE_MCP_EXISTING = 'post-add-delayed'
+        $pendingStatePath = Join-Path $temporaryRoot 'pending-registration-state.json'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $pendingStatePath
+        $pendingState = Get-Content -LiteralPath $pendingStatePath -Raw | ConvertFrom-Json
+        if ($pendingState.Registrations[0].Status -ne 'verification-failed' -or
+            -not $pendingState.Registrations[0].AwaitingVerification -or $pendingState.Registrations[0].InstalledByInstaller)
+        {
+            throw 'An inconclusive read-back must record a pending successful add without claiming ownership.'
+        }
+
+        $env:FAKE_MCP_EXISTING = '0'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $pendingStatePath
+        $confirmedState = Get-Content -LiteralPath $pendingStatePath -Raw | ConvertFrom-Json
+        & $unregisterClients -StatePath $pendingStatePath
+        $pendingCommands = @(Get-Content -LiteralPath $env:FAKE_MCP_LOG)
+        if (-not $confirmedState.Registrations[0].InstalledByInstaller -or
+            @($pendingCommands | Where-Object { $_ -like 'CODEX mcp add *' }).Count -ne 1 -or
+            'CODEX mcp remove csharp_roslyn' -notin $pendingCommands)
+        {
+            throw 'Repair must verify a pending successful add without duplicating it and allow its uninstall.'
         }
     }
     finally

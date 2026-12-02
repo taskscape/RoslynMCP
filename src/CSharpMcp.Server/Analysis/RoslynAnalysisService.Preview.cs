@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using CSharpMcp.Workspace;
 using Microsoft.CodeAnalysis;
@@ -9,6 +11,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.CodeActions;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Microsoft.CodeAnalysis.Rename;
 using Microsoft.CodeAnalysis.Text;
 
@@ -20,6 +23,9 @@ namespace CSharpMcp.Analysis;
 internal sealed partial class RoslynAnalysisService
 {
     private const int MaximumDiagnosticBaselines = 20;
+    private const int MaximumPreviewTextPerPage = 32_000;
+    private const int MaximumSingleEditText = 16_000;
+    private const int MaximumManualSignatureReferences = 50;
     private readonly ConcurrentDictionary<string, DiagnosticBaseline> diagnosticBaselines = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -50,7 +56,6 @@ internal sealed partial class RoslynAnalysisService
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(snapshot.Solution, symbolQuery, projectName, cancellationToken).ConfigureAwait(false);
         var snapshotFingerprint = await CreateSolutionFingerprintAsync(snapshot.Solution, cancellationToken).ConfigureAwait(false);
-        var pageOffset = ParseCursor(cursor, $"rename-preview:{normalizedKind}", snapshotFingerprint);
         if (!string.IsNullOrWhiteSpace(expectedFingerprint) &&
             !snapshotFingerprint.Equals(expectedFingerprint, StringComparison.OrdinalIgnoreCase))
         {
@@ -59,12 +64,18 @@ internal sealed partial class RoslynAnalysisService
 
         if (normalizedKind == "signature")
         {
+            var newParameterList = ParseSignatureParameterList(newSignature);
+            var signatureFingerprint = CreatePreviewCursorFingerprint(
+                snapshot, snapshotFingerprint, symbol, refactorKind: normalizedKind,
+                replacement: newParameterList.ToFullString(), options: default);
             return await GetSignaturePreviewCoreAsync(
                 snapshot,
                 symbol,
                 newSignature,
+                newParameterList,
                 snapshotFingerprint,
-                pageOffset,
+                signatureFingerprint,
+                ParseCursor(cursor, "rename-preview:signature", signatureFingerprint),
                 maxResults,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -79,8 +90,10 @@ internal sealed partial class RoslynAnalysisService
             throw new ArgumentException("The new name is identical to the current symbol name.", nameof(newName));
         }
 
-        var relatedSymbols = await GetRenameRelatedSymbolsAsync(symbol, snapshot.Solution, cancellationToken).ConfigureAwait(false);
         var renameOptions = new SymbolRenameOptions(renameOverloads, renameInStrings, renameInComments, renameFile);
+        var cursorFingerprint = CreatePreviewCursorFingerprint(snapshot, snapshotFingerprint, symbol, normalizedKind, newName, renameOptions);
+        var pageOffset = ParseCursor(cursor, "rename-preview:rename", cursorFingerprint);
+        var relatedSymbols = await GetRenameRelatedSymbolsAsync(symbol, snapshot.Solution, cancellationToken).ConfigureAwait(false);
         var changedSolution = await Renamer.RenameSymbolAsync(
             snapshot.Solution,
             symbol,
@@ -92,60 +105,9 @@ internal sealed partial class RoslynAnalysisService
             .SelectMany(change => change.GetChangedDocuments())
             .Distinct()
             .ToArray();
-        var previewLimit = BoundLimit(maxResults);
-        var previews = new List<object>();
-        var documentPreviews = new List<object>();
-        var affectedProjectIds = new HashSet<ProjectId>();
-        var allLocations = 0;
-        foreach (var documentId in changedDocumentIds)
-        {
-            var originalDocument = snapshot.Solution.GetDocument(documentId)
-                ?? throw new InvalidOperationException("A rename location no longer maps to a source document.");
-            var originalText = await originalDocument.GetTextAsync(cancellationToken).ConfigureAwait(false);
-            var changedDocument = changedSolution.GetDocument(documentId)
-                ?? throw new InvalidOperationException("Roslyn removed a changed document during rename preview.");
-            var changedText = await changedDocument.GetTextAsync(cancellationToken).ConfigureAwait(false);
-            var changes = changedText.GetTextChanges(originalText).OrderBy(change => change.Span.Start).ToArray();
-            allLocations += changes.Length;
-            affectedProjectIds.Add(originalDocument.Project.Id);
-            documentPreviews.Add(new
-            {
-                projectId = originalDocument.Project.Id.Id,
-                project = originalDocument.Project.Name,
-                documentId = originalDocument.Id.Id,
-                file = originalDocument.FilePath,
-                changeCount = changes.Length,
-                originalChecksum = Convert.ToHexString(originalText.GetChecksum().AsSpan()),
-                changedChecksum = Convert.ToHexString(changedText.GetChecksum().AsSpan()),
-                editsReturnedSeparately = true
-            });
-
-            foreach (var change in changes)
-            {
-                var changeIndex = allLocations - changes.Length + Array.IndexOf(changes, change);
-                if (changeIndex < pageOffset)
-                {
-                    continue;
-                }
-
-                if (previews.Count >= previewLimit)
-                {
-                    break;
-                }
-
-                var line = originalText.Lines.GetLineFromPosition(change.Span.Start);
-                previews.Add(new
-                {
-                    project = originalDocument.Project.Name,
-                    file = originalDocument.FilePath,
-                    line = line.LineNumber + 1,
-                    column = change.Span.Start - line.Start + 1,
-                    oldText = originalText.ToString(change.Span),
-                    newText = change.NewText,
-                    excerpt = Trim(line.ToString().Trim(), MaximumExcerptLength)
-                });
-            }
-        }
+        var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changedDocumentIds, pageOffset,
+            maxResults, cancellationToken).ConfigureAwait(false);
+        var affectedProjectIds = changedDocumentIds.Select(id => id.ProjectId).ToHashSet();
 
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
@@ -159,8 +121,7 @@ internal sealed partial class RoslynAnalysisService
             DiagnosticSeverity.Warning,
             includeAnalyzers: false,
             cancellationToken).ConfigureAwait(false);
-        var originalKeys = originalDiagnostics.Select(record => record.StableKey).ToHashSet(StringComparer.Ordinal);
-        var introduced = renamedDiagnostics.Where(record => !originalKeys.Contains(record.StableKey)).Take(200).ToArray();
+        var introduced = CompareDiagnosticRecords(originalDiagnostics, renamedDiagnostics).Introduced.Take(200).ToArray();
         var containingConflict = symbol.ContainingType?.GetMembers(newName)
             .Where(member => !relatedSymbols.Any(related => SymbolEqualityComparer.Default.Equals(related, member)))
             .Select(SymbolResolver.GetStableId)
@@ -216,13 +177,14 @@ internal sealed partial class RoslynAnalysisService
             options = new { renameInStrings, renameInComments, renameOverloads, renameFile },
             relatedSymbols = relatedDescriptors,
             changedDocuments = changedDocumentIds.Length,
-            totalChanges = allLocations,
+            totalChanges = page.TotalChanges,
             pageOffset,
-            nextCursor = pageOffset + previews.Count < allLocations
-                ? CreateCursor($"rename-preview:{normalizedKind}", snapshotFingerprint, pageOffset + previews.Count)
+            nextCursor = page.HasMore
+                ? CreateCursor("rename-preview:rename", cursorFingerprint, page.NextOffset)
                 : null,
-            changes = previews,
-            documents = documentPreviews,
+            changes = page.Changes,
+            documents = page.Documents,
+            omittedOversizedEdits = page.OmittedOversizedEdits,
             freshness = new
             {
                 snapshotLoadedAt = snapshot.LoadedAt,
@@ -240,7 +202,37 @@ internal sealed partial class RoslynAnalysisService
             },
             appliedToDisk = false
         };
-        return Wrap(data, previews.Count, allLocations > previews.Count, snapshot);
+        return Wrap(data, page.Changes.Count, page.Truncated, snapshot);
+    }
+
+    private static string CreatePreviewCursorFingerprint(
+        WorkspaceSnapshot snapshot,
+        string snapshotFingerprint,
+        ISymbol symbol,
+        string refactorKind,
+        string replacement,
+        SymbolRenameOptions options)
+    {
+        var declarations = symbol.DeclaringSyntaxReferences.Select(reference => new
+        {
+            projectId = snapshot.Solution.GetDocument(reference.SyntaxTree)?.Project.Id.Id,
+            reference.SyntaxTree.FilePath,
+            reference.Span
+        });
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            snapshotFingerprint,
+            snapshot.LoadedAt,
+            symbol = SymbolResolver.GetStableId(symbol),
+            declarations,
+            refactorKind,
+            replacement,
+            options.RenameOverloads,
+            options.RenameInStrings,
+            options.RenameInComments,
+            options.RenameFile
+        });
+        return Convert.ToHexString(SHA256.HashData(payload));
     }
 
     /// <summary>
@@ -270,7 +262,9 @@ internal sealed partial class RoslynAnalysisService
         WorkspaceSnapshot snapshot,
         ISymbol symbol,
         string? newSignature,
+        ParameterListSyntax newParameterList,
         string snapshotFingerprint,
+        string cursorFingerprint,
         int pageOffset,
         int maxResults,
         CancellationToken cancellationToken)
@@ -280,13 +274,12 @@ internal sealed partial class RoslynAnalysisService
             throw new ArgumentException("A signature preview requires a method or constructor symbol.", nameof(symbol));
         }
 
-        var newParameterList = ParseSignatureParameterList(newSignature);
         var relatedSymbols = await GetRenameRelatedSymbolsAsync(method, snapshot.Solution, cancellationToken).ConfigureAwait(false);
         var relatedMethods = relatedSymbols.OfType<IMethodSymbol>()
             .Append(method)
             .Distinct<IMethodSymbol>(SymbolEqualityComparer.Default)
             .ToArray();
-        var changesByDocument = new Dictionary<DocumentId, List<TextChange>>();
+        var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureCallSite?>>();
 
         foreach (var relatedMethod in relatedMethods)
         {
@@ -296,102 +289,73 @@ internal sealed partial class RoslynAnalysisService
                 var parameterList = declaration switch
                 {
                     BaseMethodDeclarationSyntax baseMethod => baseMethod.ParameterList,
+                    LocalFunctionStatementSyntax localFunction => localFunction.ParameterList,
                     _ => null
                 };
                 var document = snapshot.Solution.GetDocument(syntaxReference.SyntaxTree);
-                if (parameterList is null || document is null)
+                if (parameterList is null || document is null || SyntaxFactory.AreEquivalent(parameterList, newParameterList))
                 {
                     continue;
                 }
 
-                AddPreviewChange(
-                    changesByDocument,
-                    document.Id,
-                    new TextChange(parameterList.Span, newParameterList.WithTriviaFrom(parameterList).ToFullString()));
+                AddSignatureChange(changesByDocument, document.Id, parameterList.Span, callSite: null);
             }
+        }
 
+        var manualReferences = new HashSet<(DocumentId Document, TextSpan Span)>();
+        var duplicateEditsRemoved = 0;
+        foreach (var relatedMethod in changesByDocument.Count == 0 ? [] : relatedMethods)
+        {
             var referenceGroups = await SymbolFinder.FindReferencesAsync(
                 relatedMethod,
                 snapshot.Solution,
                 cancellationToken).ConfigureAwait(false);
-            foreach (var reference in referenceGroups.SelectMany(group => group.Locations))
+            foreach (var reference in referenceGroups
+                         .Where(group => group.Definition is IMethodSymbol definition &&
+                                         relatedMethods.Any(related => SignatureMethodsMatch(definition, related)))
+                         .SelectMany(group => group.Locations))
             {
                 var root = await reference.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
                 var model = await reference.Document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
                 var node = root?.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
+                var span = reference.Location.SourceSpan;
                 if (node is null || model is null ||
-                    !TryCreateSignatureCallSiteChange(node, model, newParameterList, cancellationToken, out var textChange))
+                    FindSignatureCallSite(node, span, model, relatedMethods, cancellationToken) is not { } callSite)
                 {
+                    if (node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().Any(invocation =>
+                            model?.GetOperation(invocation, cancellationToken) is INameOfOperation) != true)
+                    {
+                        manualReferences.Add((reference.Document.Id, span));
+                    }
+
                     continue;
                 }
 
-                AddPreviewChange(changesByDocument, reference.Document.Id, textChange);
+                if (!AddSignatureChange(changesByDocument, reference.Document.Id, callSite.Span, callSite))
+                {
+                    duplicateEditsRemoved++;
+                }
             }
         }
 
-        var duplicateOrOverlappingChanges = changesByDocument.Values
-            .SelectMany(changes => changes)
-            .GroupBy(change => (change.Span.Start, change.Span.Length, change.NewText))
-            .Sum(group => group.Count() - 1);
         var changedSolution = snapshot.Solution;
-        var affectedProjectIds = new HashSet<ProjectId>();
-        foreach (var (documentId, rawChanges) in changesByDocument)
+        foreach (var (documentId, replacements) in changesByDocument)
         {
             var document = snapshot.Solution.GetDocument(documentId)
                 ?? throw new InvalidOperationException("A signature change no longer maps to a source document.");
-            var text = await document.GetTextAsync(cancellationToken).ConfigureAwait(false);
-            var changes = rawChanges.Distinct().OrderByDescending(change => change.Span.Start).ToArray();
-            for (var index = 1; index < changes.Length; index++)
-            {
-                if (changes[index - 1].Span.OverlapsWith(changes[index].Span))
-                {
-                    throw new InvalidOperationException("Roslyn produced overlapping signature edits; narrow the symbol query and retry.");
-                }
-            }
-
-            changedSolution = changedSolution.WithDocumentText(documentId, text.WithChanges(changes));
-            affectedProjectIds.Add(document.Project.Id);
+            var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("A signature change no longer has a syntax root.");
+            var nodes = replacements.Keys.Select(span => root.FindNode(span, getInnermostNodeForTie: true));
+            var changedRoot = root.ReplaceNodes(nodes, (original, rewritten) =>
+                replacements[original.Span] is { } callSite
+                    ? RewriteSignatureArguments((ArgumentListSyntax)rewritten, callSite, newParameterList)
+                    : newParameterList.WithTriviaFrom(rewritten));
+            changedSolution = changedSolution.WithDocumentSyntaxRoot(documentId, changedRoot);
         }
 
-        var previewLimit = BoundLimit(maxResults);
-        var previews = new List<object>();
-        var documents = new List<object>();
-        var totalChanges = 0;
-        foreach (var (documentId, rawChanges) in changesByDocument.OrderBy(pair => snapshot.Solution.GetDocument(pair.Key)?.FilePath, StringComparer.OrdinalIgnoreCase))
-        {
-            var originalDocument = snapshot.Solution.GetDocument(documentId)!;
-            var originalText = await originalDocument.GetTextAsync(cancellationToken).ConfigureAwait(false);
-            var changedText = await changedSolution.GetDocument(documentId)!.GetTextAsync(cancellationToken).ConfigureAwait(false);
-            var changes = rawChanges.Distinct().OrderBy(change => change.Span.Start).ToArray();
-            totalChanges += changes.Length;
-            documents.Add(new
-            {
-                projectId = originalDocument.Project.Id.Id,
-                project = originalDocument.Project.Name,
-                documentId = originalDocument.Id.Id,
-                file = originalDocument.FilePath,
-                changeCount = changes.Length,
-                originalChecksum = Convert.ToHexString(originalText.GetChecksum().AsSpan()),
-                changedChecksum = Convert.ToHexString(changedText.GetChecksum().AsSpan()),
-                editsReturnedSeparately = true
-            });
-            foreach (var change in changes)
-            {
-                var changeIndex = totalChanges - changes.Length + Array.IndexOf(changes, change);
-                if (changeIndex < pageOffset)
-                {
-                    continue;
-                }
-
-                if (previews.Count >= previewLimit)
-                {
-                    break;
-                }
-
-                previews.Add(CreateTextEdit(change, originalText));
-            }
-        }
-
+        var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changesByDocument.Keys, pageOffset,
+            maxResults, cancellationToken).ConfigureAwait(false);
+        var affectedProjectIds = changesByDocument.Keys.Select(id => id.ProjectId).ToHashSet();
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
             affectedProjectIds,
@@ -404,12 +368,23 @@ internal sealed partial class RoslynAnalysisService
             DiagnosticSeverity.Warning,
             includeAnalyzers: false,
             cancellationToken).ConfigureAwait(false);
-        var originalKeys = originalDiagnostics.Select(record => record.StableKey).ToHashSet(StringComparer.Ordinal);
-        var introduced = changedDiagnostics.Where(record => !originalKeys.Contains(record.StableKey)).Take(200).ToArray();
+        var introduced = CompareDiagnosticRecords(originalDiagnostics, changedDiagnostics).Introduced.Take(200).ToArray();
         var relatedDescriptors = new List<SymbolDescriptor>();
         foreach (var related in relatedMethods)
         {
             relatedDescriptors.Add(await DescribeSymbolAsync(related, snapshot.Solution, cancellationToken).ConfigureAwait(false));
+        }
+
+        var manualReviewLocations = new List<SourcePosition>();
+        foreach (var (documentId, span) in manualReferences.Take(MaximumManualSignatureReferences))
+        {
+            var document = snapshot.Solution.GetDocument(documentId)!;
+            var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
+            if (tree is not null)
+            {
+                manualReviewLocations.Add(await CreatePositionAsync(document, Location.Create(tree, span), cancellationToken)
+                    .ConfigureAwait(false));
+            }
         }
 
         return Wrap(new
@@ -419,14 +394,15 @@ internal sealed partial class RoslynAnalysisService
             requestedSignature = newSignature,
             normalizedParameterList = newParameterList.ToString(),
             relatedSymbols = relatedDescriptors,
-            changedDocuments = documents.Count,
-            totalChanges,
+            changedDocuments = page.Documents.Count,
+            totalChanges = page.TotalChanges,
             pageOffset,
-            nextCursor = pageOffset + previews.Count < totalChanges
-                ? CreateCursor("rename-preview:signature", snapshotFingerprint, pageOffset + previews.Count)
+            nextCursor = page.HasMore
+                ? CreateCursor("rename-preview:signature", cursorFingerprint, page.NextOffset)
                 : null,
-            changes = previews,
-            documents,
+            changes = page.Changes,
+            documents = page.Documents,
+            omittedOversizedEdits = page.OmittedOversizedEdits,
             freshness = new
             {
                 snapshotLoadedAt = snapshot.LoadedAt,
@@ -436,12 +412,15 @@ internal sealed partial class RoslynAnalysisService
             conflicts = new
             {
                 introducedDiagnostics = introduced,
-                hasPotentialConflict = introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
+                manualReviewLocations,
+                manualReviewCount = manualReferences.Count,
+                hasPotentialConflict = manualReferences.Count > 0 ||
+                    introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
-            duplicateEditsRemoved = duplicateOrOverlappingChanges,
+            duplicateEditsRemoved,
             limitation = "Added required parameters receive compiler-valid default(Type) arguments. Review those placeholders for intended runtime values before applying the patch.",
             appliedToDisk = false
-        }, previews.Count, totalChanges > previews.Count, snapshot);
+        }, page.Changes.Count, page.Truncated, snapshot);
     }
 
     /// <summary>
@@ -471,75 +450,166 @@ internal sealed partial class RoslynAnalysisService
         return parsed.ParameterList.WithoutTrivia();
     }
 
-    /// <summary>
-    /// Rewrites one compiler-bound invocation or construction argument list to the requested parameter order.
-    /// </summary>
-    private static bool TryCreateSignatureCallSiteChange(
+    private static SignatureCallSite? FindSignatureCallSite(
         SyntaxNode node,
+        TextSpan referenceSpan,
         SemanticModel model,
-        ParameterListSyntax newParameterList,
-        CancellationToken cancellationToken,
-        out TextChange textChange)
+        IReadOnlyList<IMethodSymbol> relatedMethods,
+        CancellationToken cancellationToken)
     {
         var call = node.AncestorsAndSelf().FirstOrDefault(candidate =>
-            candidate is InvocationExpressionSyntax or ObjectCreationExpressionSyntax or ConstructorInitializerSyntax);
-        var (argumentList, calledMethod) = call switch
+            candidate is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax or ConstructorInitializerSyntax);
+        var (argumentList, targetSpan) = call switch
         {
-            InvocationExpressionSyntax invocation => (invocation.ArgumentList, model.GetSymbolInfo(invocation, cancellationToken).Symbol as IMethodSymbol),
-            ObjectCreationExpressionSyntax creation => (creation.ArgumentList, model.GetSymbolInfo(creation, cancellationToken).Symbol as IMethodSymbol),
-            ConstructorInitializerSyntax initializer => (initializer.ArgumentList, model.GetSymbolInfo(initializer, cancellationToken).Symbol as IMethodSymbol),
-            _ => (null, null)
+            InvocationExpressionSyntax invocation => (invocation.ArgumentList, invocation.Expression.Span),
+            ObjectCreationExpressionSyntax creation => (creation.ArgumentList, creation.Type.Span),
+            ImplicitObjectCreationExpressionSyntax creation => (creation.ArgumentList, creation.NewKeyword.Span),
+            ConstructorInitializerSyntax initializer => (initializer.ArgumentList, initializer.ThisOrBaseKeyword.Span),
+            _ => (null, default(TextSpan))
         };
-        if (argumentList is null || calledMethod is null)
+
+        if (call is null || argumentList is null || !targetSpan.Contains(referenceSpan))
         {
-            textChange = default;
-            return false;
+            return null;
         }
 
-        var oldArguments = new Dictionary<string, ArgumentSyntax>(StringComparer.Ordinal);
-        for (var index = 0; index < argumentList.Arguments.Count; index++)
+        var (calledMethod, boundArguments) = model.GetOperation(call, cancellationToken) switch
         {
-            var argument = argumentList.Arguments[index];
-            var parameterName = argument.NameColon?.Name.Identifier.ValueText ??
-                                (index < calledMethod.Parameters.Length ? calledMethod.Parameters[index].Name : null);
-            if (parameterName is not null)
-            {
-                oldArguments[parameterName] = argument;
-            }
+            IInvocationOperation invocation => (invocation.TargetMethod, invocation.Arguments),
+            IObjectCreationOperation creation => (creation.Constructor, creation.Arguments),
+            _ => (null, ImmutableArray<IArgumentOperation>.Empty)
+        };
+        if (calledMethod is null || !relatedMethods.Any(related => SignatureMethodsMatch(calledMethod, related)))
+        {
+            return null;
         }
 
-        var rewritten = new List<ArgumentSyntax>();
-        foreach (var parameter in newParameterList.Parameters.Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword)))
+        var explicitArguments = boundArguments
+            .Where(argument => argument.ArgumentKind == ArgumentKind.Explicit && argument.Syntax is ArgumentSyntax)
+            .ToDictionary(argument => argument.Syntax.Span);
+        var expandedParameter = boundArguments.FirstOrDefault(argument =>
+            argument.ArgumentKind is ArgumentKind.ParamArray or ArgumentKind.ParamCollection)?.Parameter;
+        var bindings = new List<SignatureArgumentBinding>(argumentList.Arguments.Count);
+        foreach (var argument in argumentList.Arguments)
         {
-            var name = parameter.Identifier.ValueText;
-            if (oldArguments.TryGetValue(name, out var existing))
+            if (explicitArguments.TryGetValue(argument.Span, out var binding) && binding.Parameter is { } parameter)
             {
-                rewritten.Add(existing.WithNameColon(SyntaxFactory.NameColon(SyntaxFactory.IdentifierName(name))));
+                bindings.Add(new SignatureArgumentBinding(parameter, IsExpanded: false));
                 continue;
             }
 
-            if (parameter.Default is not null)
+            if (expandedParameter is null || argument.NameColon is not null)
+            {
+                return null;
+            }
+
+            bindings.Add(new SignatureArgumentBinding(expandedParameter, IsExpanded: true));
+        }
+
+        return new SignatureCallSite(argumentList.Span, bindings);
+    }
+
+    private static bool SignatureMethodsMatch(IMethodSymbol candidate, IMethodSymbol related)
+    {
+        var definition = (candidate.ReducedFrom ?? candidate).OriginalDefinition;
+        var relatedDefinition = related.OriginalDefinition;
+        return SymbolEqualityComparer.Default.Equals(definition, relatedDefinition) ||
+               (Equals(definition.ContainingAssembly?.Identity, relatedDefinition.ContainingAssembly?.Identity) &&
+                definition.GetDocumentationCommentId() is { } id && id == relatedDefinition.GetDocumentationCommentId());
+    }
+
+    private static ArgumentListSyntax RewriteSignatureArguments(
+        ArgumentListSyntax argumentList,
+        SignatureCallSite callSite,
+        ParameterListSyntax newParameterList)
+    {
+        var parameters = newParameterList.Parameters
+            .Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword))
+            .ToDictionary(parameter => parameter.Identifier.ValueText, StringComparer.Ordinal);
+        var supplied = new HashSet<string>(StringComparer.Ordinal);
+        var arguments = argumentList.Arguments;
+        var rewritten = new List<(ArgumentSyntax Argument, int LastOriginalIndex)>();
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var binding = callSite.Bindings[index];
+            if (!parameters.TryGetValue(binding.Parameter.Name, out var parameter))
+            {
+                continue;
+            }
+
+            var argument = arguments[index];
+            if (binding.IsExpanded)
+            {
+                var start = index;
+                while (index + 1 < arguments.Count && callSite.Bindings[index + 1] == binding)
+                {
+                    index++;
+                }
+
+                argument = PackExpandedArguments(arguments, start, index, binding.Parameter.Type);
+            }
+
+            supplied.Add(binding.Parameter.Name);
+            rewritten.Add((WithArgumentName(argument, parameter), index));
+        }
+
+        foreach (var (name, parameter) in parameters)
+        {
+            if (supplied.Contains(name) || parameter.Default is not null || parameter.Modifiers.Any(SyntaxKind.ParamsKeyword))
             {
                 continue;
             }
 
             var type = parameter.Type ?? SyntaxFactory.PredefinedType(SyntaxFactory.Token(SyntaxKind.ObjectKeyword));
-            rewritten.Add(SyntaxFactory.Argument(SyntaxFactory.DefaultExpression(type.WithoutTrivia()))
-                .WithNameColon(SyntaxFactory.NameColon(SyntaxFactory.IdentifierName(name))));
+            var placeholder = SyntaxFactory.Argument(SyntaxFactory.DefaultExpression(type.WithoutTrivia()));
+            rewritten.Add((WithArgumentName(placeholder, parameter), -1));
         }
 
-        var replacement = SyntaxFactory.ArgumentList(SyntaxFactory.SeparatedList(rewritten)).WithTriviaFrom(argumentList);
-        textChange = new TextChange(argumentList.Span, replacement.ToFullString());
-        return true;
+        var separators = rewritten.SkipLast(1).Select(slot =>
+            slot.LastOriginalIndex >= 0 && slot.LastOriginalIndex < arguments.SeparatorCount
+                ? arguments.GetSeparator(slot.LastOriginalIndex)
+                : SyntaxFactory.Token(SyntaxKind.CommaToken).WithTrailingTrivia(SyntaxFactory.Space));
+        return argumentList.WithArguments(SyntaxFactory.SeparatedList(rewritten.Select(slot => slot.Argument), separators));
     }
 
-    /// <summary>
-    /// Adds one edit while preserving document grouping for immutable solution updates.
-    /// </summary>
-    private static void AddPreviewChange(
-        IDictionary<DocumentId, List<TextChange>> changesByDocument,
+    private static ArgumentSyntax WithArgumentName(ArgumentSyntax argument, ParameterSyntax parameter)
+    {
+        if (argument.NameColon?.Name.Identifier.ValueText == parameter.Identifier.ValueText)
+        {
+            return argument;
+        }
+
+        var name = SyntaxFactory.NameColon(SyntaxFactory.IdentifierName(parameter.Identifier.WithoutTrivia()));
+        return argument.WithNameColon(name.WithTrailingTrivia(SyntaxFactory.Space));
+    }
+
+    private static ArgumentSyntax PackExpandedArguments(
+        SeparatedSyntaxList<ArgumentSyntax> arguments,
+        int start,
+        int end,
+        ITypeSymbol type)
+    {
+        var expressions = Enumerable.Range(start, end - start + 1).Select(index => arguments[index].Expression);
+        var separators = Enumerable.Range(start, end - start).Select(arguments.GetSeparator);
+        if (type is IArrayTypeSymbol)
+        {
+            var arrayType = (ArrayTypeSyntax)SyntaxFactory.ParseTypeName(type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+            var initializer = SyntaxFactory.InitializerExpression(
+                SyntaxKind.ArrayInitializerExpression, SyntaxFactory.SeparatedList(expressions, separators));
+            var array = SyntaxFactory.ArrayCreationExpression(arrayType, initializer)
+                .WithNewKeyword(SyntaxFactory.Token(SyntaxKind.NewKeyword).WithTrailingTrivia(SyntaxFactory.Space));
+            return SyntaxFactory.Argument(array);
+        }
+
+        var elements = expressions.Select(expression => (CollectionElementSyntax)SyntaxFactory.ExpressionElement(expression));
+        return SyntaxFactory.Argument(SyntaxFactory.CollectionExpression(SyntaxFactory.SeparatedList(elements, separators)));
+    }
+
+    private static bool AddSignatureChange(
+        IDictionary<DocumentId, Dictionary<TextSpan, SignatureCallSite?>> changesByDocument,
         DocumentId documentId,
-        TextChange change)
+        TextSpan span,
+        SignatureCallSite? callSite)
     {
         if (!changesByDocument.TryGetValue(documentId, out var changes))
         {
@@ -547,24 +617,87 @@ internal sealed partial class RoslynAnalysisService
             changesByDocument[documentId] = changes;
         }
 
-        changes.Add(change);
+        return changes.TryAdd(span, callSite);
     }
 
-    /// <summary>
-    /// Creates one structured text edit with original source coordinates.
-    /// </summary>
-    private static object CreateTextEdit(TextChange change, SourceText originalText)
+    private static async Task<RefactorEditPage> CreateRefactorEditPageAsync(
+        Solution originalSolution,
+        Solution changedSolution,
+        IEnumerable<DocumentId> changedDocumentIds,
+        int pageOffset,
+        int maxResults,
+        CancellationToken cancellationToken)
+    {
+        var maximumResults = BoundLimit(maxResults);
+        var changes = new List<object>();
+        var documents = new List<object>();
+        var totalChanges = 0;
+        var omittedOversizedEdits = 0;
+        var remainingText = MaximumPreviewTextPerPage;
+        var pageFull = false;
+        foreach (var original in changedDocumentIds.Select(originalSolution.GetDocument).OfType<Document>()
+                     .OrderBy(document => document.FilePath, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(document => document.Project.FilePath, StringComparer.OrdinalIgnoreCase)
+                     .ThenBy(document => document.Id.Id))
+        {
+            var changed = changedSolution.GetDocument(original.Id)
+                ?? throw new InvalidOperationException("The refactor removed a changed document.");
+            var originalText = await original.GetTextAsync(cancellationToken).ConfigureAwait(false);
+            var changedText = await changed.GetTextAsync(cancellationToken).ConfigureAwait(false);
+            var documentChanges = (await changed.GetTextChangesAsync(original, cancellationToken).ConfigureAwait(false))
+                .OrderBy(change => change.Span.Start)
+                .ToArray();
+            documents.Add(new
+            {
+                projectId = original.Project.Id.Id,
+                project = original.Project.Name,
+                documentId = original.Id.Id,
+                file = original.FilePath,
+                changeCount = documentChanges.Length,
+                originalChecksum = Convert.ToHexString(originalText.GetChecksum().AsSpan()),
+                changedChecksum = Convert.ToHexString(changedText.GetChecksum().AsSpan()),
+                editsReturnedSeparately = true
+            });
+
+            var documentOffset = Math.Max(0, pageOffset - totalChanges);
+            totalChanges += documentChanges.Length;
+            for (var index = documentOffset; index < documentChanges.Length && !pageFull; index++)
+            {
+                var change = documentChanges[index];
+                var textLength = (long)change.Span.Length + (change.NewText?.Length ?? 0);
+                var oversized = textLength > MaximumSingleEditText;
+                var cost = oversized ? 0 : (int)textLength + MaximumExcerptLength;
+                if (changes.Count >= maximumResults || cost > remainingText)
+                {
+                    pageFull = true;
+                    break;
+                }
+
+                remainingText -= cost;
+                omittedOversizedEdits += oversized ? 1 : 0;
+                changes.Add(CreateTextEdit(original, change, originalText, oversized));
+            }
+        }
+
+        return new RefactorEditPage(changes, documents, totalChanges, pageOffset + changes.Count, omittedOversizedEdits);
+    }
+
+    private static object CreateTextEdit(Document document, TextChange change, SourceText originalText, bool oversized)
     {
         var line = originalText.Lines.GetLineFromPosition(change.Span.Start);
         return new
         {
+            project = document.Project.Name,
+            file = document.FilePath,
             start = change.Span.Start,
             length = change.Span.Length,
             line = line.LineNumber + 1,
             column = change.Span.Start - line.Start + 1,
-            oldText = originalText.ToString(change.Span),
-            newText = change.NewText,
-            excerpt = Trim(line.ToString().Trim(), MaximumExcerptLength)
+            oldText = oversized ? null : originalText.ToString(change.Span),
+            newText = oversized ? null : change.NewText,
+            newTextLength = change.NewText?.Length ?? 0,
+            omittedDueToSize = oversized,
+            excerpt = oversized ? null : Trim(line.ToString().Trim(), MaximumExcerptLength)
         };
     }
 
@@ -629,10 +762,7 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var limit = BoundLimit(maxResults);
-        var beforeKeys = stored.Diagnostics.Select(record => record.StableKey).ToHashSet(StringComparer.Ordinal);
-        var currentKeys = current.Select(record => record.StableKey).ToHashSet(StringComparer.Ordinal);
-        var introducedAll = current.Where(record => !beforeKeys.Contains(record.StableKey)).ToArray();
-        var resolvedAll = stored.Diagnostics.Where(record => !currentKeys.Contains(record.StableKey)).ToArray();
+        var (introducedAll, resolvedAll) = CompareDiagnosticRecords(stored.Diagnostics, current);
         var introduced = introducedAll.Take(limit).ToArray();
         var remaining = Math.Max(0, limit - introduced.Length);
         var resolved = resolvedAll.Take(remaining).ToArray();
@@ -648,10 +778,10 @@ internal sealed partial class RoslynAnalysisService
             {
                 baseline = stored.Diagnostics.Count,
                 current = current.Count,
-                introduced = introducedAll.Length,
-                resolved = resolvedAll.Length
+                introduced = introducedAll.Count,
+                resolved = resolvedAll.Count
             }
-        }, introduced.Length + resolved.Length, introducedAll.Length > introduced.Length || resolvedAll.Length > resolved.Length, snapshot);
+        }, introduced.Length + resolved.Length, introducedAll.Count > introduced.Length || resolvedAll.Count > resolved.Length, snapshot);
     }
 
     /// <summary>
@@ -914,30 +1044,29 @@ internal sealed partial class RoslynAnalysisService
                 continue;
             }
 
-            ImmutableArray<Diagnostic> diagnostics;
             var analyzers = includeAnalyzers
                 ? project.AnalyzerReferences.SelectMany(reference => reference.GetAnalyzers(project.Language)).ToImmutableArray()
                 : [];
-            if (analyzers.Length > 0)
-            {
-                diagnostics = await compilation.WithAnalyzers(analyzers).GetAllDiagnosticsAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                diagnostics = compilation.GetDiagnostics(cancellationToken);
-            }
+            var diagnostics = await GetProjectDiagnosticsAsync(
+                compilation, project, analyzers, includeSuppressed: false, cancellationToken).ConfigureAwait(false);
 
             foreach (var diagnostic in diagnostics.Where(diagnostic => diagnostic.Severity >= minimumSeverity))
             {
-                var lineSpan = diagnostic.Location.GetLineSpan();
+                var location = diagnostic.Location;
+                var lineSpan = location.GetLineSpan();
+                var span = location.SourceSpan;
+                var source = location.SourceTree?.GetText(cancellationToken);
+                var anchor = source is null ? null : source.ToString(new TextSpan(span.Start, Math.Min(span.Length, 160)));
                 results.Add(new DiagnosticRecord(
                     project.Name,
                     diagnostic.Id,
                     diagnostic.Severity.ToString(),
                     diagnostic.GetMessage(),
                     lineSpan.Path,
-                    diagnostic.Location.IsInSource ? lineSpan.StartLinePosition.Line + 1 : null,
-                    diagnostic.Location.IsInSource ? lineSpan.StartLinePosition.Character + 1 : null));
+                    location.IsInSource ? lineSpan.StartLinePosition.Line + 1 : null,
+                    location.IsInSource ? lineSpan.StartLinePosition.Character + 1 : null,
+                    project.FilePath,
+                    anchor));
             }
         }
 
@@ -946,6 +1075,52 @@ internal sealed partial class RoslynAnalysisService
             .ThenBy(record => record.File, StringComparer.OrdinalIgnoreCase)
             .ThenBy(record => record.Line)
             .ToArray();
+    }
+
+    private static (IReadOnlyList<DiagnosticRecord> Introduced, IReadOnlyList<DiagnosticRecord> Resolved)
+        CompareDiagnosticRecords(IReadOnlyList<DiagnosticRecord> before, IReadOnlyList<DiagnosticRecord> current)
+    {
+        var beforeGroups = before.ToLookup(record => record.Identity);
+        var currentGroups = current.ToLookup(record => record.Identity);
+        var introduced = new List<DiagnosticRecord>();
+        var resolved = new List<DiagnosticRecord>();
+        foreach (var identity in beforeGroups.Select(group => group.Key).Union(currentGroups.Select(group => group.Key)))
+        {
+            var oldGroup = beforeGroups[identity];
+            var currentGroup = currentGroups[identity];
+            var unmatchedOld = SubtractDiagnosticPositions(oldGroup, currentGroup);
+            var unmatchedCurrent = SubtractDiagnosticPositions(currentGroup, oldGroup);
+
+            // After matching unchanged positions, each remaining matching source anchor accounts for one moved occurrence.
+            var movedCount = Math.Min(unmatchedOld.Count, unmatchedCurrent.Count);
+            introduced.AddRange(unmatchedCurrent.Skip(movedCount));
+            resolved.AddRange(unmatchedOld.Skip(movedCount));
+        }
+
+        return (introduced, resolved);
+    }
+
+    private static List<DiagnosticRecord> SubtractDiagnosticPositions(
+        IEnumerable<DiagnosticRecord> occurrences,
+        IEnumerable<DiagnosticRecord> otherOccurrences)
+    {
+        var positions = otherOccurrences.GroupBy(record => (record.Line, record.Column))
+            .ToDictionary(group => group.Key, group => group.Count());
+        var unmatched = new List<DiagnosticRecord>();
+        foreach (var record in occurrences)
+        {
+            var position = (record.Line, record.Column);
+            if (positions.GetValueOrDefault(position) > 0)
+            {
+                positions[position]--;
+            }
+            else
+            {
+                unmatched.Add(record);
+            }
+        }
+
+        return unmatched;
     }
 
     private void TrimDiagnosticBaselines()
@@ -970,6 +1145,22 @@ internal sealed partial class RoslynAnalysisService
             "FactAttribute" or "TheoryAttribute" or "TestAttribute" or "TestCaseAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute");
     }
 
+    private sealed record RefactorEditPage(
+        IReadOnlyList<object> Changes,
+        IReadOnlyList<object> Documents,
+        int TotalChanges,
+        int NextOffset,
+        int OmittedOversizedEdits)
+    {
+        public bool HasMore => NextOffset < TotalChanges;
+
+        public bool Truncated => Changes.Count < TotalChanges || OmittedOversizedEdits > 0;
+    }
+
+    private sealed record SignatureCallSite(TextSpan Span, IReadOnlyList<SignatureArgumentBinding> Bindings);
+
+    private sealed record SignatureArgumentBinding(IParameterSymbol Parameter, bool IsExpanded);
+
     private sealed record DiagnosticBaseline(
         string Token,
         string WorkspacePath,
@@ -986,8 +1177,14 @@ internal sealed partial class RoslynAnalysisService
         string Message,
         string? File,
         int? Line,
-        int? Column)
+        int? Column,
+        [property: JsonIgnore] string? ProjectPath,
+        [property: JsonIgnore] string? Anchor)
     {
         public string StableKey => $"{Project}|{Id}|{Severity}|{Message}|{File}|{Line}|{Column}";
+
+        [JsonIgnore]
+        public (string Project, string? ProjectPath, string Id, string Severity, string Message, string? File, string? Anchor)
+            Identity => (Project, ProjectPath, Id, Severity, Message, File, Anchor);
     }
 }

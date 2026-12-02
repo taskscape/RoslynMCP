@@ -410,7 +410,6 @@ internal sealed partial class RoslynAnalysisService
                 continue;
             }
 
-            ImmutableArray<Diagnostic> projectDiagnostics;
             var analyzers = includeAnalyzers
                 ? project.AnalyzerReferences.SelectMany(reference => reference.GetAnalyzers(project.Language)).ToImmutableArray()
                 : [];
@@ -430,17 +429,8 @@ internal sealed partial class RoslynAnalysisService
                     .ToArray();
             }
 
-            if (analyzers.Length > 0)
-            {
-                projectDiagnostics = await compilation
-                    .WithAnalyzers(analyzers, options: null)
-                    .GetAllDiagnosticsAsync(cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                projectDiagnostics = compilation.GetDiagnostics(cancellationToken);
-            }
+            var projectDiagnostics = await GetProjectDiagnosticsAsync(
+                compilation, project, analyzers, includeSuppressed, cancellationToken).ConfigureAwait(false);
 
             diagnostics.AddRange(projectDiagnostics
                 .Where(diagnostic => diagnostic.Severity >= severity)
@@ -493,6 +483,33 @@ internal sealed partial class RoslynAnalysisService
             counts = ordered.GroupBy(item => item.Diagnostic.Severity.ToString())
                 .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal)
         }, results.Count, ordered.Length > results.Count, snapshot);
+    }
+
+    private static async Task<ImmutableArray<Diagnostic>> GetProjectDiagnosticsAsync(
+        Compilation compilation,
+        Project project,
+        ImmutableArray<DiagnosticAnalyzer> analyzers,
+        bool includeSuppressed,
+        CancellationToken cancellationToken)
+    {
+        if (includeSuppressed)
+        {
+            compilation = compilation.WithOptions(compilation.Options.WithReportSuppressedDiagnostics(true));
+        }
+
+        if (analyzers.IsEmpty)
+        {
+            return compilation.GetDiagnostics(cancellationToken);
+        }
+
+        var options = new CompilationWithAnalyzersOptions(
+            project.AnalyzerOptions,
+            onAnalyzerException: null,
+            concurrentAnalysis: true,
+            logAnalyzerExecutionTime: false,
+            reportSuppressedDiagnostics: includeSuppressed);
+        return await compilation.WithAnalyzers(analyzers, options)
+            .GetAllDiagnosticsAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

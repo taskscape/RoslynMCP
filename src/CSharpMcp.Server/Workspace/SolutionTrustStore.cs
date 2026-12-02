@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 
@@ -15,8 +17,8 @@ internal sealed class SolutionTrustStore
 
     private readonly object syncRoot = new();
     private readonly HashSet<string> sessionRoots = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> persistentRoots = new(StringComparer.OrdinalIgnoreCase);
     private readonly string storePath;
+    private readonly string storeMutexName;
     private readonly ILogger<SolutionTrustStore> logger;
 
     /// <summary>
@@ -38,8 +40,10 @@ internal sealed class SolutionTrustStore
     internal SolutionTrustStore(string storePath, ILogger<SolutionTrustStore> logger)
     {
         this.storePath = Path.GetFullPath(storePath);
+        var pathIdentity = OperatingSystem.IsWindows() ? this.storePath.ToUpperInvariant() : this.storePath;
+        var crossSessionPrefix = OperatingSystem.IsWindows() ? @"Global\" : string.Empty;
+        storeMutexName = $"{crossSessionPrefix}CSharpMCP.Trust.{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(pathIdentity)))}";
         this.logger = logger;
-        LoadPersistentRoots();
     }
 
     /// <summary>
@@ -51,22 +55,20 @@ internal sealed class SolutionTrustStore
         lock (syncRoot)
         {
             sessionRoots.Add(root);
-            if (persist && persistentRoots.Add(root))
+            if (persist)
             {
                 try
                 {
-                    SavePersistentRoots();
+                    UpdatePersistentRoots(roots => roots.Add(root));
                 }
                 catch (Exception exception)
                 {
-                    // A failed write must not be reported as persisted on the next attempt.
-                    persistentRoots.Remove(root);
                     logger.LogError(exception, "Could not persist trust at {TrustStorePath}; session trust remains available", storePath);
                     throw;
                 }
             }
 
-            return new TrustEntry(root, sessionRoots.Contains(root), persistentRoots.Contains(root));
+            return new TrustEntry(root, SessionTrusted: true, Persisted: persist || ReadPersistentRoots().Contains(root));
         }
     }
 
@@ -75,31 +77,30 @@ internal sealed class SolutionTrustStore
     /// </summary>
     public TrustRevocation Revoke(string workspaceOrDirectoryPath)
     {
-        var root = NormalizeRoot(workspaceOrDirectoryPath, requireExisting: false);
+        var fullPath = NormalizeDirectoryPath(workspaceOrDirectoryPath);
         lock (syncRoot)
         {
-            var sessionRemoved = sessionRoots.Remove(root);
-            var persistentRemoved = persistentRoots.Remove(root);
-            if (persistentRemoved)
+            var root = fullPath;
+            bool persistentRemoved;
+            try
             {
-                try
+                persistentRemoved = UpdatePersistentRoots(roots =>
                 {
-                    SavePersistentRoots();
-                }
-                catch (Exception exception)
-                {
-                    persistentRoots.Add(root);
-                    if (sessionRemoved)
+                    if (!roots.Contains(fullPath) && !sessionRoots.Contains(fullPath))
                     {
-                        sessionRoots.Add(root);
+                        root = NormalizeRoot(fullPath, requireExisting: false);
                     }
 
-                    logger.LogError(exception, "Could not persist trust revocation at {TrustStorePath}; revocation can be retried", storePath);
-                    throw;
-                }
+                    return roots.Remove(root);
+                });
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Could not persist trust revocation at {TrustStorePath}; revocation can be retried", storePath);
+                throw;
             }
 
-            return new TrustRevocation(root, sessionRemoved, persistentRemoved);
+            return new TrustRevocation(root, sessionRoots.Remove(root), persistentRemoved);
         }
     }
 
@@ -110,6 +111,7 @@ internal sealed class SolutionTrustStore
     {
         lock (syncRoot)
         {
+            var persistentRoots = ReadPersistentRoots();
             return sessionRoots.Concat(persistentRoots)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Order(StringComparer.OrdinalIgnoreCase)
@@ -123,16 +125,10 @@ internal sealed class SolutionTrustStore
     /// </summary>
     public void EnsureTrusted(string workspacePath)
     {
-        var fullPath = Path.GetFullPath(workspacePath);
-        lock (syncRoot)
+        if (!IsTrusted(workspacePath))
         {
-            if (sessionRoots.Concat(persistentRoots).Any(root => IsWithinRoot(fullPath, root)))
-            {
-                return;
-            }
+            throw new UntrustedWorkspaceException(Path.GetFullPath(workspacePath));
         }
-
-        throw new UntrustedWorkspaceException(fullPath);
     }
 
     /// <summary>
@@ -143,33 +139,64 @@ internal sealed class SolutionTrustStore
         var fullPath = Path.GetFullPath(workspacePath);
         lock (syncRoot)
         {
-            return sessionRoots.Concat(persistentRoots).Any(root => IsWithinRoot(fullPath, root));
+            return sessionRoots.Any(root => IsWithinRoot(fullPath, root)) ||
+                   ReadPersistentRoots().Any(root => IsWithinRoot(fullPath, root));
         }
     }
 
-    private void LoadPersistentRoots()
+    private HashSet<string> ReadPersistentRoots(bool requireAvailable = false)
     {
-        if (!File.Exists(storePath))
+        try
         {
-            return;
+            using var stream = File.Open(storePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            var model = JsonSerializer.Deserialize<TrustStoreModel>(stream, JsonOptions);
+            return (model?.Roots ?? []).Select(NormalizeDirectoryPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is JsonException or ArgumentException or NotSupportedException ||
+                                          !requireAvailable && exception is (IOException or UnauthorizedAccessException))
+        {
+            logger.LogWarning(exception, "Could not load the CSharpMCP trust store at {TrustStorePath}; no persistent trust was granted. Session trust is available", storePath);
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private bool UpdatePersistentRoots(Func<HashSet<string>, bool> update)
+    {
+        using var storeMutex = new Mutex(initiallyOwned: false, storeMutexName);
+        try
+        {
+            if (!storeMutex.WaitOne(TimeSpan.FromSeconds(5)))
+            {
+                throw new IOException("Timed out waiting to update the CSharpMCP trust store.");
+            }
+        }
+        catch (AbandonedMutexException)
+        {
+            // Ownership transfers here. Each previous update committed through atomic replacement.
         }
 
         try
         {
-            var model = JsonSerializer.Deserialize<TrustStoreModel>(File.ReadAllText(storePath), JsonOptions);
-            foreach (var root in model?.Roots ?? [])
+            var roots = ReadPersistentRoots(requireAvailable: true);
+            var changed = update(roots);
+            if (changed)
             {
-                persistentRoots.Add(NormalizeRoot(root, requireExisting: false));
+                SavePersistentRoots(roots);
             }
+
+            return changed;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException)
+        finally
         {
-            persistentRoots.Clear();
-            logger.LogWarning(exception, "Could not load the CSharpMCP trust store at {TrustStorePath}; no persistent trust was granted. Session trust is available", storePath);
+            storeMutex.ReleaseMutex();
         }
     }
 
-    private void SavePersistentRoots()
+    private void SavePersistentRoots(HashSet<string> persistentRoots)
     {
         var directory = Path.GetDirectoryName(storePath)
             ?? throw new InvalidOperationException("The trust-store path has no parent directory.");
@@ -200,7 +227,8 @@ internal sealed class SolutionTrustStore
             return Path.TrimEndingDirectorySeparator(fullPath);
         }
 
-        if (File.Exists(fullPath) || !requireExisting && Path.HasExtension(fullPath))
+        var extension = Path.GetExtension(fullPath);
+        if (File.Exists(fullPath) || !requireExisting && SolutionWorkspaceCache.IsSupportedWorkspaceExtension(extension))
         {
             return Path.TrimEndingDirectorySeparator(
                 Path.GetDirectoryName(fullPath)
@@ -213,6 +241,12 @@ internal sealed class SolutionTrustStore
         }
 
         return Path.TrimEndingDirectorySeparator(fullPath);
+    }
+
+    private static string NormalizeDirectoryPath(string directoryPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath));
     }
 
     private static bool IsWithinRoot(string path, string root)

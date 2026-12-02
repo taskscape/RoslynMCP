@@ -50,52 +50,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $releaseJson = & gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish 2>$null
-          $releaseExitCode = $LASTEXITCODE
-
-          if ($releaseExitCode -eq 0)
-          {
-              $release = $releaseJson | ConvertFrom-Json
-              $state = if ($release.isDraft) { 'resume' } else { 'skip' }
-              if ($state -eq 'resume' -and $release.targetCommitish -ne $env:GITHUB_SHA)
-              {
-                  throw "Draft release $env:RELEASE_TAG targets $($release.targetCommitish) instead of release revision $env:GITHUB_SHA."
-              }
-          }
-          else
-          {
-              $state = 'create'
-          }
-
-          if ($state -ne 'skip')
-          {
-              git show-ref --verify --quiet "refs/tags/$env:RELEASE_TAG"
-              $tagExists = $LASTEXITCODE -eq 0
-
-              if ($tagExists)
-              {
-                  $tagCommit = (git rev-list -n 1 $env:RELEASE_TAG).Trim()
-                  if ($tagCommit -ne $env:GITHUB_SHA)
-                  {
-                      throw "Tag $env:RELEASE_TAG points to $tagCommit instead of release revision $env:GITHUB_SHA."
-                  }
-              }
-          }
-
+          $state = ./scripts/Publish-InstallerRelease.ps1 -Operation Determine -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA
           "state=$state" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Release state for ${env:RELEASE_TAG}: $state"
 
-          $global:LASTEXITCODE = 0
-
       - name: Build and verify the installer
-        if: steps.release_state.outputs.state != 'skip'
+        if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         shell: pwsh
         run: |
           ./scripts/Build-Installer.ps1 -Version '${{ steps.version.outputs.version }}'
 
       - name: Create the checksum manifest
-        if: steps.release_state.outputs.state != 'skip'
+        if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         id: artifact
         shell: pwsh
         run: |
@@ -113,55 +79,25 @@ jobs:
           "installer=$installer" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "checksum=$checksum" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Create or resume the draft release
-        if: steps.release_state.outputs.state != 'skip'
+      - name: Publish the verified draft release
+        if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_INSTALLER: ${{ steps.artifact.outputs.installer }}
+          RELEASE_CHECKSUM: ${{ steps.artifact.outputs.checksum }}
         run: |
-          if ('${{ steps.release_state.outputs.state }}' -eq 'create')
-          {
-              git show-ref --verify --quiet "refs/tags/$env:RELEASE_TAG"
-              if ($LASTEXITCODE -eq 0)
-              {
-                  gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --verify-tag --draft --generate-notes --title "CSharpMCP $env:RELEASE_VERSION"
-              }
-              else
-              {
-                  gh release create $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --generate-notes --title "CSharpMCP $env:RELEASE_VERSION"
-              }
-          }
+          ./scripts/Publish-InstallerRelease.ps1 -Operation Publish -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA -Installer $env:RELEASE_INSTALLER -Checksum $env:RELEASE_CHECKSUM
 
-          gh release upload $env:RELEASE_TAG '${{ steps.artifact.outputs.installer }}' '${{ steps.artifact.outputs.checksum }}' --repo $env:GITHUB_REPOSITORY --clobber
-          gh release edit $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --draft=false
-
-      - name: Verify the published release
-        if: steps.release_state.outputs.state != 'skip'
+      - name: Repair a missing checksum on an existing release
+        if: steps.release_state.outputs.state == 'repair-checksum'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          $release = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
-          if ($release.isDraft)
-          {
-              throw "Release $env:RELEASE_TAG is still a draft."
-          }
-
-          $expectedAssets = @(
-              'CSharpMCP-${{ steps.version.outputs.version }}-win-x64-Setup.exe',
-              'CSharpMCP-${{ steps.version.outputs.version }}-win-x64-Setup.exe.sha256'
-          )
-          $publishedAssets = @($release.assets | ForEach-Object { $_.name })
-          foreach ($expectedAsset in $expectedAssets)
-          {
-              if ($expectedAsset -notin $publishedAssets)
-              {
-                  throw "Release $env:RELEASE_TAG is missing '$expectedAsset'."
-              }
-          }
+          ./scripts/Publish-InstallerRelease.ps1 -Operation RepairChecksum -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA
 
       - name: Report an existing release
         if: steps.release_state.outputs.state == 'skip'

@@ -177,6 +177,7 @@ internal sealed partial class RoslynAnalysisService
         var resultLimit = BoundLimit(maxResults);
         var variants = new List<object>();
         var totalItems = 0;
+        var matrixTruncated = false;
         foreach (var configuration in requestedConfigurations)
         {
             foreach (var targetFramework in requestedTargetFrameworks)
@@ -204,7 +205,7 @@ internal sealed partial class RoslynAnalysisService
                     var compilation = await variantProject.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
                     var allDiagnostics = compilation?.GetDiagnostics(cancellationToken)
                         .Where(diagnostic => diagnostic.Severity >= DiagnosticSeverity.Warning)
-                        .ToArray() ?? [];
+                        .Take(resultLimit + 1).ToArray() ?? [];
                     var diagnostics = allDiagnostics.Take(resultLimit).Select(diagnostic => new
                     {
                         diagnostic.Id,
@@ -214,6 +215,8 @@ internal sealed partial class RoslynAnalysisService
                         line = diagnostic.Location.IsInSource ? diagnostic.Location.GetLineSpan().StartLinePosition.Line + 1 : (int?)null,
                         column = diagnostic.Location.IsInSource ? diagnostic.Location.GetLineSpan().StartLinePosition.Character + 1 : (int?)null
                     }).ToArray();
+                    var variantTruncated = allDiagnostics.Length > resultLimit;
+                    totalItems += diagnostics.Length;
                     var documentResults = new List<object>();
                     var documents = selectedDocument is null
                         ? variantProject.Documents
@@ -228,21 +231,25 @@ internal sealed partial class RoslynAnalysisService
                             continue;
                         }
 
-                        var declarations = root.DescendantNodes()
+                        var declaredSymbols = root.DescendantNodes()
                             .Where(node => node is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax or MethodDeclarationSyntax or PropertyDeclarationSyntax)
                             .Select(node => model.GetDeclaredSymbol(node, cancellationToken))
-                            .Where(symbol => symbol is not null)
-                            .Cast<ISymbol>()
+                            .OfType<ISymbol>()
+                            .Take(resultLimit + 1)
+                            .ToArray();
+                        var declarations = declaredSymbols.Take(resultLimit)
                             .Select(symbol => new
                             {
                                 id = SymbolResolver.GetStableId(symbol),
                                 display = SymbolResolver.GetDisplay(symbol),
                                 kind = symbol.Kind.ToString()
                             })
-                            .Take(resultLimit)
                             .ToArray();
-                        var inactiveRegions = root.DescendantTrivia(descendIntoTrivia: true)
+                        var disabledTrivia = root.DescendantTrivia(descendIntoTrivia: true)
                             .Where(trivia => trivia.IsKind(SyntaxKind.DisabledTextTrivia))
+                            .Take(resultLimit + 1)
+                            .ToArray();
+                        var inactiveRegions = disabledTrivia.Take(resultLimit)
                             .Select(trivia =>
                             {
                                 var line = text.Lines.GetLineFromPosition(trivia.SpanStart);
@@ -254,9 +261,9 @@ internal sealed partial class RoslynAnalysisService
                                     excerpt = Trim(trivia.ToString().Trim(), MaximumExcerptLength)
                                 };
                             })
-                            .Take(resultLimit)
                             .ToArray();
-                        totalItems += declarations.Length + inactiveRegions.Length + diagnostics.Length;
+                        variantTruncated |= declaredSymbols.Length > resultLimit || disabledTrivia.Length > resultLimit;
+                        totalItems += declarations.Length + inactiveRegions.Length;
                         documentResults.Add(new
                         {
                             document.Name,
@@ -275,8 +282,9 @@ internal sealed partial class RoslynAnalysisService
                         workspaceLoadDiagnostics = snapshot.LoadDiagnostics,
                         documents = documentResults,
                         diagnostics,
-                        truncated = allDiagnostics.Length > diagnostics.Length
+                        truncated = variantTruncated
                     });
+                    matrixTruncated |= variantTruncated;
                 }
             }
         }
@@ -291,7 +299,7 @@ internal sealed partial class RoslynAnalysisService
             variants,
             limitation = "Each target framework and Configuration is a separate MSBuildWorkspace evaluation; missing SDKs, workloads, feeds, or generated prerequisites remain visible in workspaceLoadDiagnostics."
         };
-        return Wrap(data, totalItems, variants.Any(variant => (bool)variant.GetType().GetProperty("truncated")!.GetValue(variant)!), representativeSnapshot);
+        return Wrap(data, totalItems, matrixTruncated, representativeSnapshot);
     }
 
     /// <summary>
@@ -464,10 +472,15 @@ internal sealed partial class RoslynAnalysisService
             {
                 using var document = JsonDocument.Parse(File.ReadAllText(workspacePath));
                 if (document.RootElement.TryGetProperty("solution", out var solution) &&
+                    solution.TryGetProperty("path", out var solutionPath) &&
+                    solutionPath.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(solutionPath.GetString()) &&
                     solution.TryGetProperty("projects", out var selectedProjects))
                 {
+                    var solutionDirectory = Path.GetDirectoryName(Path.GetFullPath(
+                        solutionPath.GetString()!.Replace('\\', Path.DirectorySeparatorChar), root))!;
                     return selectedProjects.EnumerateArray()
-                        .Select(element => Path.GetFullPath(element.GetString()!, root))
+                        .Select(element => Path.GetFullPath(element.GetString()!.Replace('\\', Path.DirectorySeparatorChar), solutionDirectory))
                         .Distinct(StringComparer.OrdinalIgnoreCase)
                         .Order(StringComparer.OrdinalIgnoreCase)
                         .ToArray();

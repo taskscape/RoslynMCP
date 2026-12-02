@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
@@ -16,6 +17,13 @@ internal sealed partial class RoslynAnalysisService
         @"\bat\s+(?<symbol>[^\r\n]+?)(?:\s+in\s+(?<file>.*?):line\s+(?<line>\d+))?\s*$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromSeconds(1));
+    private static readonly SymbolDisplayFormat StackTypeFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
+    private static readonly SymbolDisplayFormat ShortStackTypeFormat = new(
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
+    private static readonly SymbolDisplayFormat StackDeclaringTypeFormat = new(
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces);
 
     /// <summary>
     /// Returns a deterministic public API surface and optionally compares it with JSON or assembly baseline data.
@@ -100,7 +108,7 @@ internal sealed partial class RoslynAnalysisService
             : "none";
         var cursorFingerprint = $"{snapshot.LoadedAt.UtcTicks}:{projectName}:{baselinePath}:{baselineVersion}:{includeCurrentSurface}";
         var pageOffset = ParseCursor(cursor, "api-compatibility", cursorFingerprint);
-        var pageTotal = baseline is null ? current.Count : orderedChanges.Length;
+        var pageTotal = baseline is null ? (includeCurrentSurface ? current.Count : 0) : orderedChanges.Length;
         var pageReturned = Math.Min(limit, Math.Max(0, pageTotal - pageOffset));
         var data = new
         {
@@ -120,7 +128,7 @@ internal sealed partial class RoslynAnalysisService
                 ? current.Skip(baseline is null ? pageOffset : 0).Take(limit).ToArray()
                 : null,
             pageOffset,
-            pagedSection = baseline is null ? "currentSurface" : "changes",
+            pagedSection = baseline is null ? (includeCurrentSurface ? "currentSurface" : "none") : "changes",
             nextCursor = pageOffset + pageReturned < pageTotal
                 ? CreateCursor("api-compatibility", cursorFingerprint, pageOffset + pageReturned)
                 : null,
@@ -332,41 +340,80 @@ internal sealed partial class RoslynAnalysisService
         var parsedFrames = stackTrace.ReplaceLineEndings("\n").Split('\n')
             .Select(line => (Line: line, Match: StackFramePattern.Match(line)))
             .Where(item => item.Match.Success)
-            .Take(limit)
+            .Take(limit + 1)
             .ToArray();
         var methods = await EnumerateSourceMethodsAsync(snapshot.Solution, cancellationToken).ConfigureAwait(false);
         var results = new List<object>();
-        foreach (var frame in parsedFrames)
+        foreach (var frame in parsedFrames.Take(limit))
         {
             var rawSymbol = frame.Match.Groups["symbol"].Value.Trim();
             var normalized = NormalizeStackSymbol(rawSymbol);
+            var file = frame.Match.Groups["file"];
+            var line = frame.Match.Groups["line"];
+            int? lineNumber = null;
+            if (line.Success)
+            {
+                if (!int.TryParse(line.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedLine) || parsedLine < 1)
+                {
+                    results.Add(new
+                    {
+                        raw = frame.Line.Trim(),
+                        normalized,
+                        status = "invalid",
+                        candidates = Array.Empty<string>(),
+                        reportedFile = file.Value,
+                        reportedLineText = line.Value
+                    });
+                    continue;
+                }
+
+                lineNumber = parsedLine;
+            }
+
             var openParen = normalized.IndexOf('(');
+            var closeParen = normalized.LastIndexOf(')');
             var qualified = openParen >= 0 ? normalized[..openParen] : normalized;
+            var genericArguments = qualified.IndexOf('[');
+            if (genericArguments >= 0)
+            {
+                qualified = qualified[..genericArguments];
+            }
+
             var lastDot = qualified.LastIndexOf('.');
             var methodName = lastDot >= 0 ? qualified[(lastDot + 1)..] : qualified;
-            var typeName = lastDot >= 0 ? qualified[..lastDot] : string.Empty;
+            var typeName = lastDot >= 0 ? qualified[..lastDot].TrimEnd('.') : string.Empty;
+            // A generated frame's parameters belong to MoveNext or a closure, rather than its source method.
+            var parameters = openParen >= 0 && closeParen > openParen && !rawSymbol.Contains("+<", StringComparison.Ordinal)
+                ? SplitStackParameters(normalized[(openParen + 1)..closeParen])
+                : null;
             var candidates = methods.Where(method =>
-                    method.Name.Equals(methodName, StringComparison.Ordinal) &&
-                    (typeName.Length == 0 || SymbolResolver.GetDisplay(method.ContainingType).Contains(typeName, StringComparison.Ordinal)))
-                .Take(20)
+                    (method.Name.Equals(methodName, StringComparison.Ordinal) ||
+                     method.MetadataName.TrimStart('.').Equals(methodName, StringComparison.Ordinal)) &&
+                    (typeName.Length == 0 || method.ContainingType.Name.Equals(typeName, StringComparison.Ordinal) ||
+                     method.ContainingType.ToDisplayString(StackDeclaringTypeFormat).Equals(typeName, StringComparison.Ordinal)) &&
+                    (parameters is null || parameters.Count == method.Parameters.Length &&
+                     parameters.Zip(method.Parameters).All(pair => StackParameterMatches(pair.First, pair.Second))))
                 .ToArray();
-            var exactSource = TryResolveFrameByFileAndLine(snapshot.Solution, frame.Match, cancellationToken);
-            ISymbol? resolved = await exactSource.ConfigureAwait(false) ?? (candidates.Length == 1 ? candidates[0] : null);
+            var sourceMatches = file.Success && lineNumber is int sourceLine
+                ? candidates.Where(method => StackFrameMatchesSource(method, file.Value, sourceLine)).ToArray()
+                : [];
+            var matches = sourceMatches.Length > 0 ? sourceMatches : candidates;
+            var resolved = matches.Length == 1 ? matches[0] : null;
             results.Add(new
             {
                 raw = frame.Line.Trim(),
                 normalized,
-                status = resolved is not null ? "resolved" : candidates.Length > 1 ? "ambiguous" : "notFound",
+                status = resolved is not null ? "resolved" : matches.Length > 1 ? "ambiguous" : "notFound",
                 symbol = resolved is null
                     ? null
                     : await DescribeSymbolAsync(resolved, snapshot.Solution, cancellationToken).ConfigureAwait(false),
-                candidates = resolved is null ? candidates.Select(SymbolResolver.GetStableId).ToArray() : [],
-                reportedFile = frame.Match.Groups["file"].Success ? frame.Match.Groups["file"].Value : null,
-                reportedLine = frame.Match.Groups["line"].Success ? int.Parse(frame.Match.Groups["line"].Value) : (int?)null
+                candidates = resolved is null ? matches.Take(20).Select(SymbolResolver.GetStableId).ToArray() : [],
+                reportedFile = file.Success ? file.Value : null,
+                reportedLine = lineNumber
             });
         }
 
-        return Wrap(new { frames = results }, results.Count, parsedFrames.Length >= limit, snapshot);
+        return Wrap(new { frames = results }, results.Count, parsedFrames.Length > limit, snapshot);
     }
 
     /// <summary>
@@ -703,34 +750,81 @@ internal sealed partial class RoslynAnalysisService
         return results;
     }
 
-    private static async Task<ISymbol?> TryResolveFrameByFileAndLine(
-        Solution solution,
-        Match frame,
-        CancellationToken cancellationToken)
+    private static IReadOnlyList<string> SplitStackParameters(string signature)
     {
-        if (!frame.Groups["file"].Success || !frame.Groups["line"].Success ||
-            !int.TryParse(frame.Groups["line"].Value, out var lineNumber))
+        var parameters = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var index = 0; index < signature.Length; index++)
         {
-            return null;
+            switch (signature[index])
+            {
+                case '[' or '<' or '(':
+                    depth++;
+                    break;
+                case ']' or '>' or ')':
+                    depth--;
+                    break;
+                case ',' when depth == 0:
+                    parameters.Add(signature[start..index].Trim());
+                    start = index + 1;
+                    break;
+            }
         }
 
-        var path = Path.GetFullPath(frame.Groups["file"].Value);
-        var document = solution.Projects.SelectMany(project => project.Documents)
-            .FirstOrDefault(candidate => candidate.FilePath is not null &&
-                                         Path.GetFullPath(candidate.FilePath).Equals(path, StringComparison.OrdinalIgnoreCase));
-        if (document is null)
+        if (!string.IsNullOrWhiteSpace(signature[start..]))
         {
-            return null;
+            parameters.Add(signature[start..].Trim());
         }
 
-        var text = await document.GetTextAsync(cancellationToken).ConfigureAwait(false);
-        if (lineNumber < 1 || lineNumber > text.Lines.Count)
+        return parameters;
+    }
+
+    private static bool StackParameterMatches(string reported, IParameterSymbol parameter)
+    {
+        var byRef = reported.StartsWith("ref ", StringComparison.Ordinal) ||
+                    reported.StartsWith("out ", StringComparison.Ordinal) ||
+                    reported.StartsWith("in ", StringComparison.Ordinal);
+        var type = byRef ? reported[(reported.IndexOf(' ') + 1)..].TrimStart() : reported;
+        if (type.EndsWith($" {parameter.Name}", StringComparison.Ordinal))
         {
-            return null;
+            type = type[..^(parameter.Name.Length + 1)];
         }
 
-        var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
-        return model?.GetEnclosingSymbol(text.Lines[lineNumber - 1].Start, cancellationToken);
+        byRef |= type.EndsWith('&');
+        if (byRef != (parameter.RefKind != RefKind.None))
+        {
+            return false;
+        }
+
+        type = type.TrimEnd('&').Replace(" ", string.Empty, StringComparison.Ordinal);
+        return (parameter.Type.TypeKind == TypeKind.Dynamic && type is "Object" or "System.Object" or "object") ||
+               MatchesDisplay(StackTypeFormat) || MatchesDisplay(ShortStackTypeFormat) ||
+               MatchesDisplay(SymbolDisplayFormat.MinimallyQualifiedFormat);
+
+        bool MatchesDisplay(SymbolDisplayFormat format)
+        {
+            var display = parameter.Type.ToDisplayString(format).Replace(" ", string.Empty, StringComparison.Ordinal);
+            return type.Equals(display, StringComparison.Ordinal) ||
+                   type.Equals(display.Replace('<', '[').Replace('>', ']'), StringComparison.Ordinal);
+        }
+    }
+
+    private static bool StackFrameMatchesSource(IMethodSymbol method, string file, int line)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var normalizedFile = file.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        var zeroBasedLine = line - 1;
+        return method.DeclaringSyntaxReferences.Any(reference =>
+            MatchesLocation(reference.SyntaxTree.GetLineSpan(reference.Span)) ||
+            MatchesLocation(reference.SyntaxTree.GetMappedLineSpan(reference.Span)));
+
+        bool MatchesLocation(FileLinePositionSpan location)
+        {
+            return location.Path.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar)
+                       .Equals(normalizedFile, comparison) &&
+                   zeroBasedLine >= location.StartLinePosition.Line && zeroBasedLine <= location.EndLinePosition.Line;
+        }
     }
 
     private sealed record ApiSurfaceItem(

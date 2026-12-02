@@ -2,6 +2,7 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Operations;
+using Microsoft.CodeAnalysis.Text;
 
 namespace CSharpMcp.Analysis;
 
@@ -213,13 +214,14 @@ internal sealed partial class RoslynAnalysisService
             .ToArray();
         var limit = BoundLimit(maxResults);
         var applications = new List<AttributeApplication>();
+        var visitedApplications = new HashSet<(DocumentId Document, TextSpan Span)>();
         foreach (var location in locations)
         {
             var root = await location.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
             var model = await location.Document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
             var node = root?.FindNode(location.Location.SourceSpan, getInnermostNodeForTie: true);
             var attribute = node?.AncestorsAndSelf().OfType<AttributeSyntax>().FirstOrDefault();
-            if (attribute is null || model is null)
+            if (attribute is null || model is null || !visitedApplications.Add((location.Document.Id, attribute.Span)))
             {
                 continue;
             }
@@ -259,7 +261,7 @@ internal sealed partial class RoslynAnalysisService
                         direct.Target, snapshot.Solution, cancellationToken: cancellationToken).ConfigureAwait(false),
                     _ => []
                 };
-                foreach (var inheritedTarget in inheritedTargets)
+                foreach (var inheritedTarget in inheritedTargets.Distinct(SymbolEqualityComparer.Default))
                 {
                     if (kinds.Count > 0 && !kinds.Contains(inheritedTarget.Kind))
                     {
@@ -281,14 +283,13 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        var deduplicated = applications
-            .GroupBy(item => $"{SymbolResolver.GetStableId(item.Target)}|{SymbolResolver.GetStableId(item.InheritedFrom ?? item.Target)}", StringComparer.Ordinal)
-            .Select(group => group.First())
+        var ordered = applications
             .OrderBy(item => item.Location?.File, StringComparer.OrdinalIgnoreCase)
             .ThenBy(item => item.Location?.Line)
+            .ThenBy(item => item.Location?.Column)
             .ToArray();
         var results = new List<object>();
-        foreach (var application in deduplicated.Take(limit))
+        foreach (var application in ordered.Take(limit))
         {
             results.Add(new
             {
@@ -329,7 +330,7 @@ internal sealed partial class RoslynAnalysisService
             inheritedCount = applications.Count - directCount,
             usages = results,
             migrationGroups
-        }, results.Count, deduplicated.Length > results.Count, snapshot);
+        }, results.Count, ordered.Length > results.Count, snapshot);
     }
 
     /// <summary>

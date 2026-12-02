@@ -109,6 +109,7 @@ Name: "{localappdata}\CSharpMCP\logs"
 Source: "{#PublishDir}\*"; DestDir: "{app}\server"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
 Source: "..\.agents\skills\*"; DestDir: "{app}\.agents\skills"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\scripts\Install-RoslynSkills.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "..\scripts\CSharpMcpClientRegistration.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\Register-CSharpMcpClients.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\scripts\Unregister-CSharpMcpClients.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion

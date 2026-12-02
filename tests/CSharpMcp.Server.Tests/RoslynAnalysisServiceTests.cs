@@ -1098,12 +1098,14 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
         var trustPath = Path.Combine(testRoot, "revocation-trust.json");
         var store = new SolutionTrustStore(trustPath, NullLogger<SolutionTrustStore>.Instance);
         store.Trust(testRoot, persist: true);
-        File.Delete(trustPath);
+        var savedTrustPath = trustPath + ".backup";
+        File.Move(trustPath, savedTrustPath);
         Directory.CreateDirectory(trustPath);
         var failure = Assert.ThrowsAny<Exception>(() => store.Revoke(testRoot));
         Assert.True(failure is IOException or UnauthorizedAccessException);
-        Assert.True(Assert.Single(store.List()).Persisted);
+        Assert.True(Assert.Single(store.List()).SessionTrusted);
         Directory.Delete(trustPath);
+        File.Move(savedTrustPath, trustPath);
         Assert.True(store.Revoke(testRoot).PersistentTrustRemoved);
         Assert.Empty(store.List());
         Assert.Empty(new SolutionTrustStore(trustPath, NullLogger<SolutionTrustStore>.Instance).List());
