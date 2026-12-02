@@ -161,7 +161,15 @@ $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $PSNativeCommandUseErrorActionPreference = $false
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-if ([Console]::ReadLine() -cne 'start') { exit -1 }
+# Windows PowerShell can receive a BOM from the redirected input writer.
+$startupInput = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8, $true, 1024, $true)
+try { $startSignal = $startupInput.ReadLine() }
+finally { $startupInput.Dispose() }
+if ($startSignal -cne 'start')
+{
+    [Console]::Error.WriteLine('The client command worker did not receive its startup signal.')
+    exit -1
+}
 $invocation = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__INVOCATION__')) | ConvertFrom-Json
 [string[]] $clientArguments = $invocation.Arguments
 try {

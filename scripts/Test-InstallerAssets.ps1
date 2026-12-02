@@ -388,9 +388,28 @@ exit /b 0
     try
     {
         $env:PATH = "$temporaryRoot;$previousPath"
-        $env:FAKE_MCP_LOG = $fakeLog
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'utf8-handshake.log'
         $env:FAKE_MCP_EXISTING = '0'
         $env:FAKE_MCP_SERVER = $fakeServerPath
+        . (Join-Path $PSScriptRoot 'CSharpMcpClientRegistration.ps1')
+        $originalInputEncoding = [Console]::InputEncoding
+        try
+        {
+            # Windows PowerShell can write a UTF-8 preamble into a redirected child pipe.
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($true)
+            $fakeClient = Find-ClientCommand -Name 'codex'
+            $lookup = Invoke-ClientCommand -Command $fakeClient -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope
+            if ($lookup.ExitCode -ne 1 -or -not (Test-ClientRegistrationAbsent -Result $lookup))
+            {
+                throw "The worker did not run the fake client with a UTF-8 input preamble (exit $($lookup.ExitCode)). $($lookup.Output -join ' ')"
+            }
+        }
+        finally
+        {
+            [Console]::InputEncoding = $originalInputEncoding
+        }
+
+        $env:FAKE_MCP_LOG = $fakeLog
         $dryRunStatePath = Join-Path $temporaryRoot 'dry-run-state.json'
         $dryRun = & (Join-Path $repositoryRoot 'scripts\Register-CSharpMcpClients.ps1') `
             -ServerPath $fakeServerPath -Client Both -InstallSkills -SkillsUserProfilePath $skillsProfile `
@@ -909,7 +928,6 @@ exit 1
 [System.IO.File]::WriteAllText("$env:FAKE_MCP_LOG.childpid", [string] $PID)
 Start-Sleep -Seconds 30
 '@ | Set-Content -LiteralPath "$env:FAKE_MCP_LOG.wait.ps1" -Encoding ASCII
-        . (Join-Path $PSScriptRoot 'CSharpMcpClientRegistration.ps1')
         $fakeClient = Find-ClientCommand -Name 'codex'
         $timeout = Invoke-ClientCommand -Command $fakeClient -Arguments @('mcp', 'get', 'csharp_roslyn') -UseUserScope -TimeoutMilliseconds 8000
         $childIdPath = "$env:FAKE_MCP_LOG.childpid"
