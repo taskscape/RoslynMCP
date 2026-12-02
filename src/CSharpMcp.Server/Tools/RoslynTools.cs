@@ -744,16 +744,23 @@ internal sealed class RoslynTools
         [Description("Exact project context for a document included in multiple projects or target frameworks.")] string? projectName = null,
         CancellationToken cancellationToken = default)
     {
-        return await ExecuteDocumentQueryAsync(() => analysisService.GetRegionFlowAsync(
-            workspacePath,
-            documentPath,
-            startLine,
-            startColumn,
-            endLine,
-            endColumn,
-            kind,
-            projectName,
-            cancellationToken)).ConfigureAwait(false);
+        try
+        {
+            return await ExecuteDocumentQueryAsync(() => analysisService.GetRegionFlowAsync(
+                workspacePath,
+                documentPath,
+                startLine,
+                startColumn,
+                endLine,
+                endColumn,
+                kind,
+                projectName,
+                cancellationToken)).ConfigureAwait(false);
+        }
+        catch (ArgumentException exception)
+        {
+            throw new McpException(exception.Message, exception);
+        }
     }
 
     /// <summary>

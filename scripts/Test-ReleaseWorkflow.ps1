@@ -193,6 +193,21 @@ try
 {
     'installer fixture payload' | Set-Content -LiteralPath $installer
     $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+    $draft = $fixture.Release
+    foreach ($badManifest in @("$('0' * 64)  $installerName", "$hash  previous-release.exe"))
+    {
+        foreach ($existingRelease in @($null, $draft))
+        {
+            $fixture.Release = $existingRelease
+            $callCount = $fixture.Calls.Count
+            $badManifest | Set-Content -LiteralPath $checksum -Encoding ascii
+            Assert-Failure { & $publishScriptPath -Operation Publish @options -Installer $installer -Checksum $checksum } 'must contain the installer digest and filename'
+            if ($fixture.Calls.Count -ne $callCount + 1 -or $fixture.Calls[-1] -ne 'view')
+            {
+                throw 'An invalid checksum manifest must be rejected before creating, uploading to, or publishing a release.'
+            }
+        }
+    }
     "$hash  $installerName" | Set-Content -LiteralPath $checksum -Encoding ascii
     $fixture.TagCommit = $revision
     $fixture.UploadResult = 'fail-checksum'

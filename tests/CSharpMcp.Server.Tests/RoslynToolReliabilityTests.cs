@@ -547,6 +547,42 @@ public sealed class RoslynToolReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task JsonApiBaselineReportsRemovalOfTheImplicitDefaultConstructor()
+    {
+        var original = Write("Original/Fixture.csproj", ProjectXml);
+        Write("Original/Api.cs", "public class Api { }");
+        var changed = Write("Changed/Fixture.csproj", ProjectXml);
+        Write("Changed/Api.cs", "public class Api { public Api(int value) { } }");
+
+        var surface = Serialize(await analysis.GetApiCompatibilityAsync(original, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data").GetProperty("currentSurface");
+        Assert.Contains(surface.EnumerateArray(), item => item.GetProperty("id").GetString() == "M:Api.#ctor");
+        var baseline = Write("baseline.json", surface.GetRawText());
+        var unchanged = Serialize(await analysis.GetApiCompatibilityAsync(original, null, baseline, false, null, 50, CancellationToken.None));
+        Assert.Empty(unchanged.GetProperty("data").GetProperty("changes").EnumerateArray());
+
+        var equivalent = Write("Equivalent/Fixture.csproj", ProjectXml);
+        Write("Equivalent/Api.cs", "public class Api { public Api() { } }");
+        var explicitlyDeclared = Serialize(await analysis.GetApiCompatibilityAsync(equivalent, null, baseline, false, null, 50, CancellationToken.None));
+        Assert.Empty(explicitlyDeclared.GetProperty("data").GetProperty("changes").EnumerateArray());
+
+        var comparison = Serialize(await analysis.GetApiCompatibilityAsync(changed, null, baseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        Assert.Equal(1, comparison.GetProperty("counts").GetProperty("breaking").GetInt32());
+        var removal = Assert.Single(comparison.GetProperty("changes").EnumerateArray(), item =>
+            item.GetProperty("change").GetString() == "removed");
+        Assert.Equal("Breaking", removal.GetProperty("severity").GetString());
+        Assert.Equal("M:Api.#ctor", removal.GetProperty("baseline").GetProperty("id").GetString());
+
+        var legacyBaseline = Write("legacy.json", JsonSerializer.Serialize(surface.EnumerateArray().Where(item =>
+            item.GetProperty("id").GetString() != "M:Api.#ctor")));
+        var legacyComparison = Serialize(await analysis.GetApiCompatibilityAsync(original, null, legacyBaseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        Assert.Equal(0, legacyComparison.GetProperty("counts").GetProperty("breaking").GetInt32());
+        Assert.Contains("Regenerate older JSON baselines", legacyComparison.GetProperty("baselineFormat").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ApiSurfaceExcludesTypesAndMembersInsideNonPublicContainers()
     {
         var project = Write("Fixture.csproj", ProjectXml);
@@ -602,6 +638,123 @@ public sealed class RoslynToolReliabilityTests : IDisposable
             CancellationToken.None));
         var filteredProject = Assert.Single(filtered.GetProperty("data").GetProperty("projects").EnumerateArray());
         Assert.Single(filteredProject.GetProperty("generators").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task DiagnosticsAndBaselinesIncludeLocationlessGeneratorErrorsWithoutGeneratedFiles()
+    {
+        EmitAnalyzer(Path.Combine(root, "ValidationGenerator.dll"), """
+            using Microsoft.CodeAnalysis;
+
+            [Generator]
+            public sealed class ValidationGenerator : ISourceGenerator
+            {
+                public void Initialize(GeneratorInitializationContext context) { }
+                public void Execute(GeneratorExecutionContext context) =>
+                    context.ReportDiagnostic(Diagnostic.Create(
+                        new DiagnosticDescriptor("ROSAUD001", "Validation failed", "Generator validation failed",
+                            "Build", DiagnosticSeverity.Error, isEnabledByDefault: true),
+                        Location.None));
+            }
+            """);
+        var project = Write("Fixture.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Analyzer Include="ValidationGenerator.dll" /></ItemGroup>
+            </Project>
+            """);
+        var source = Write("Subject.cs", "public sealed class Subject { }");
+
+        foreach (var includeAnalyzers in new[] { false, true })
+        {
+            var diagnostics = Serialize(await analysis.GetDiagnosticsAsync(project, null, "error", includeAnalyzers, null,
+                "ROSAUD001", false, 50, CancellationToken.None)).GetProperty("data");
+            var diagnostic = Assert.Single(diagnostics.GetProperty("diagnostics").EnumerateArray());
+            Assert.Equal("ROSAUD001", diagnostic.GetProperty("id").GetString());
+            Assert.Equal("generator", diagnostic.GetProperty("origin").GetString());
+            Assert.Equal(JsonValueKind.Null, diagnostic.GetProperty("location").GetProperty("line").ValueKind);
+            Assert.Empty(diagnostic.GetProperty("analyzers").EnumerateArray());
+            Assert.Equal(1, diagnostics.GetProperty("counts").GetProperty("Error").GetInt32());
+
+            var baseline = Serialize(await analysis.GetDiagnosticsDeltaAsync(project, null, null, "error", includeAnalyzers,
+                50, CancellationToken.None)).GetProperty("data");
+            Assert.Equal(1, baseline.GetProperty("diagnosticCount").GetInt32());
+            var comparison = Serialize(await analysis.GetDiagnosticsDeltaAsync(project, baseline.GetProperty("baselineToken").GetString(),
+                null, "error", includeAnalyzers, 50, CancellationToken.None)).GetProperty("data");
+            Assert.Equal(1, comparison.GetProperty("counts").GetProperty("current").GetInt32());
+            Assert.Empty(comparison.GetProperty("introduced").EnumerateArray());
+            Assert.Empty(comparison.GetProperty("resolved").EnumerateArray());
+        }
+
+        var filtered = Serialize(await analysis.GetDiagnosticsAsync(project, null, "error", true, source, "ROSAUD001",
+            false, 50, CancellationToken.None)).GetProperty("data");
+        Assert.Empty(filtered.GetProperty("diagnostics").EnumerateArray());
+        var inventory = Serialize(await analysis.GetSourceGeneratorInventoryAsync(project, null, "ValidationGenerator", null,
+            false, null, 50, CancellationToken.None)).GetProperty("data");
+        var generatorProject = Assert.Single(inventory.GetProperty("projects").EnumerateArray());
+        Assert.Empty(generatorProject.GetProperty("generatedDocuments").EnumerateArray());
+        Assert.Contains(generatorProject.GetProperty("generatorDiagnostics").EnumerateArray(),
+            item => item.GetProperty("id").GetString() == "ROSAUD001");
+    }
+
+    [Fact]
+    public async Task RegionFlowFindsOnlySiblingStatementsAndRejectsCrossBlockRanges()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var source = Write("Example.cs", """
+            public static class Example
+            {
+                public static int Compute(bool enabled)
+                {
+                    if (enabled)
+                    {
+                        int value = 1;
+                        return value;
+                    } // end conditional
+                    return 0;
+                }
+
+                public static int Select(int argument)
+                {
+                    switch (argument)
+                    {
+                        case 1:
+                            int result = argument;
+                            return result;
+                        default:
+                            return -1;
+                    }
+                }
+            }
+            """);
+
+        async Task<JsonElement> AnalyzeAsync(string first, string last)
+        {
+            var start = FindPosition(source, first);
+            var end = FindPosition(source, last);
+            return Serialize(await analysis.GetRegionFlowAsync(project, source, start.Line, start.Column, end.Line,
+                end.Column + last.Length, "both", null, CancellationToken.None)).GetProperty("data");
+        }
+
+        var single = await AnalyzeAsync("int value = 1;", "int value = 1;");
+        Assert.Equal(1, single.GetProperty("analyzedSpan").GetProperty("statementCount").GetInt32());
+        var declared = Assert.Single(single.GetProperty("dataFlow").GetProperty("variablesDeclared").EnumerateArray());
+        Assert.Equal("value", declared.GetProperty("id").GetString());
+
+        var siblings = await AnalyzeAsync("int value = 1;", "return value;");
+        Assert.Equal(2, siblings.GetProperty("analyzedSpan").GetProperty("statementCount").GetInt32());
+        Assert.True(siblings.GetProperty("controlFlow").GetProperty("succeeded").GetBoolean());
+        Assert.Equal("return value;", Assert.Single(siblings.GetProperty("controlFlow").GetProperty("returnStatements").EnumerateArray()).GetString());
+
+        var wholeIf = await AnalyzeAsync("if (enabled)", "} // end conditional");
+        Assert.Equal(1, wholeIf.GetProperty("analyzedSpan").GetProperty("statementCount").GetInt32());
+
+        var switchSection = await AnalyzeAsync("int result = argument;", "return result;");
+        Assert.Equal(2, switchSection.GetProperty("analyzedSpan").GetProperty("statementCount").GetInt32());
+        Assert.True(switchSection.GetProperty("controlFlow").GetProperty("succeeded").GetBoolean());
+
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => AnalyzeAsync("int value = 1;", "return 0;"));
+        Assert.Contains("contiguous statements in one block or switch section", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

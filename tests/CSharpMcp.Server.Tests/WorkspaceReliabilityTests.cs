@@ -52,18 +52,29 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         Assert.Contains(updatedCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Id == "CS0234");
     }
 
-    [Fact]
-    public async Task ReferencedBinaryCreationReplacementAndDeletionRefreshDiagnostics()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReferencedBinaryCreationReplacementAndDeletionRefreshDiagnostics(bool useExpandedHintPath)
     {
-        var libraryDirectory = Directory.CreateDirectory(Path.Combine(root, "Library")).FullName;
+        var libraryDirectory = Directory.CreateDirectory(Path.Combine(root, "Library", "Debug")).FullName;
         var reference = Path.Combine(libraryDirectory, "Feature.dll");
         var app = CreateProject("App", "public sealed class Consumer { public FixtureLibrary.Original Value { get; set; } = new(); }",
-            """<ItemGroup><Reference Include="Feature"><HintPath>../Library/Feature.dll</HintPath></Reference></ItemGroup>""");
+            useExpandedHintPath
+                ? """
+                  <PropertyGroup>
+                    <ReferenceDirectory>$(MSBuildProjectDirectory)/../Library/$(Configuration)</ReferenceDirectory>
+                  </PropertyGroup>
+                  <ItemGroup><Reference Include="Feature"><HintPath>$(ReferenceDirectory)/Feature.dll</HintPath></Reference></ItemGroup>
+                  """
+                : """<ItemGroup><Reference Include="Feature"><HintPath>../Library/Debug/Feature.dll</HintPath></Reference></ItemGroup>""");
         using var cache = CreateWorkspaceCache();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var missing = await cache.GetSnapshotAsync(app, timeout.Token);
         var missingCompilation = await GetCompilationAsync(missing, "App", timeout.Token);
         Assert.Contains(missingCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Id == "CS0246");
+        var release = new WorkspaceLoadOptions("Release", null);
+        var releaseSnapshot = useExpandedHintPath ? await cache.GetSnapshotAsync(app, release, timeout.Token) : null;
 
         void EmitLibrary(string filePath, string className)
         {
@@ -79,6 +90,10 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         var present = await cache.GetSnapshotAsync(app, timeout.Token);
         var presentCompilation = await GetCompilationAsync(present, "App", timeout.Token);
         Assert.DoesNotContain(presentCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+        if (releaseSnapshot is not null)
+        {
+            Assert.Same(releaseSnapshot, await cache.GetSnapshotAsync(app, release, timeout.Token));
+        }
 
         var replacement = Path.Combine(libraryDirectory, "Replacement.dll");
         EmitLibrary(replacement, "Renamed");
@@ -218,6 +233,95 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         var health = await cache.GetHealthAsync(app, timeout.Token);
         Assert.Equal(1, health.CacheEntryCount);
         Assert.Same(pending, health.Snapshot);
+    }
+
+    [Fact]
+    public async Task RetiredEvaluationIsDisposedWhenItsOwnReadersFinish()
+    {
+        var app = CreateProject("App", "public sealed class Original { }");
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var firstRequest = cache.BeginRequest();
+        var first = await cache.GetSnapshotAsync(app, timeout.Token);
+
+        File.WriteAllText(Path.ChangeExtension(app, ".cs"), "public sealed class Intermediate { }");
+        WorkspaceSnapshot intermediate;
+        using (cache.BeginRequest())
+        {
+            intermediate = await WaitForFreshSnapshotAsync(cache, app, first, timeout.Token);
+            File.WriteAllText(Path.ChangeExtension(app, ".cs"), "public sealed class Current { }");
+            using (cache.BeginRequest())
+            {
+                var current = await WaitForFreshSnapshotAsync(cache, app, intermediate, timeout.Token);
+                Assert.NotNull((await GetCompilationAsync(current, "App", timeout.Token)).GetTypeByMetadataName("Current"));
+            }
+
+            Assert.Single(intermediate.Solution.Workspace.CurrentSolution.Projects);
+            Assert.Single(first.Solution.Workspace.CurrentSolution.Projects);
+        }
+
+        // A retired workspace clears its current solution when disposed. Its cached immutable solution
+        // still exists, so checking that immutable solution alone would miss retained workspace state.
+        Assert.Empty(intermediate.Solution.Workspace.CurrentSolution.Projects);
+        Assert.Single(first.Solution.Workspace.CurrentSolution.Projects);
+        firstRequest.Dispose();
+        Assert.Empty(first.Solution.Workspace.CurrentSolution.Projects);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkspaceWatcherRecoversAndCachesUnchangedRequests(bool recoverableOverflow)
+    {
+        var app = CreateProject("App", "public sealed class Consumer { }");
+        var watchers = new List<TestFileSystemWatcher>();
+        using var cache = CreateWorkspaceCache(watcherFactory: directory =>
+        {
+            var watcher = new TestFileSystemWatcher(directory);
+            watchers.Add(watcher);
+            return watcher;
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var original = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.False(original.IsInvalidated);
+        var firstWatcher = Assert.Single(watchers);
+
+        firstWatcher.ReportError(recoverableOverflow ? new InternalBufferOverflowException("overflow") : new IOException("watch failed"));
+        var recovered = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.True(recovered.ReloadedForThisCheck);
+        Assert.False(recovered.IsInvalidated);
+        Assert.Equal("WatcherError", recovered.LastInvalidationReason);
+        Assert.Equal(2, watchers.Count);
+        Assert.NotSame(firstWatcher, watchers[1]);
+
+        var reused = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.False(reused.ReloadedForThisCheck);
+        Assert.Equal(original.ReloadCount + 1, reused.ReloadCount);
+        Assert.Same(recovered.Snapshot, reused.Snapshot);
+
+        File.WriteAllText(Path.ChangeExtension(app, ".cs"), "public sealed class Changed { }");
+        var afterChange = await WaitForFreshSnapshotAsync(cache, app, reused.Snapshot, timeout.Token);
+        Assert.NotNull((await GetCompilationAsync(afterChange, "App", timeout.Token)).GetTypeByMetadataName("Changed"));
+    }
+
+    [Fact]
+    public async Task WorkspaceWatcherStartupRetriesAfterTransientFailure()
+    {
+        var app = CreateProject("App", "public sealed class Consumer { }");
+        var watcherAvailable = false;
+        using var cache = CreateWorkspaceCache(watcherFactory: directory => watcherAvailable
+            ? new FileSystemWatcher(directory)
+            : throw new IOException("watch unavailable"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var failed = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.True(failed.IsInvalidated);
+        Assert.Equal("WatcherStartFailed", failed.LastInvalidationReason);
+
+        watcherAvailable = true;
+        var recovered = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.False(recovered.IsInvalidated);
+        Assert.True(recovered.ReloadedForThisCheck);
+        Assert.Same(recovered.Snapshot, await cache.GetSnapshotAsync(app, timeout.Token));
     }
 
     [Fact]
@@ -462,6 +566,52 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         Assert.NotNull((await GetCompilationAsync(updated, "App", timeout.Token)).GetTypeByMetadataName("RenamedType"));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task AddingFilesMatchedByEvaluatedCompileGlobsRefreshesCompilation(bool external, bool existingMatch)
+    {
+        var extension = external ? "cs" : "code";
+        var glob = external ? "../Shared/**/*.cs" : "Shared/**/*.code";
+        var app = CreateProject("App", "public sealed class Consumer { public Later Value { get; set; } = new(); }",
+            $"""
+             <PropertyGroup><SharedCompileGlob>{glob}</SharedCompileGlob></PropertyGroup>
+             <ItemGroup><Compile Include="$(SharedCompileGlob)" LinkBase="Shared" /></ItemGroup>
+             """);
+        var shared = Path.Combine(external ? root : Path.GetDirectoryName(app)!, "Shared");
+        if (existingMatch || !external)
+        {
+            Directory.CreateDirectory(shared);
+        }
+
+        if (existingMatch)
+        {
+            File.WriteAllText(Path.Combine(shared, $"Existing.{extension}"), "public sealed class Existing { }");
+        }
+
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        var before = initial.IsInvalidated ? await cache.GetSnapshotAsync(app, timeout.Token) : initial.Snapshot;
+        var originalCompilation = await GetCompilationAsync(before, "App", timeout.Token);
+        Assert.Contains(originalCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Id == "CS0246");
+        if (external)
+        {
+            File.WriteAllText(Path.Combine(root, "Unrelated.cs"), "public sealed class Unrelated { }");
+            await Task.Delay(200, timeout.Token);
+            Assert.Same(before, await cache.GetSnapshotAsync(app, timeout.Token));
+        }
+
+        Directory.CreateDirectory(shared);
+        File.WriteAllText(Path.Combine(shared, $"New.{extension}"), "public sealed class Later { }");
+        var after = await WaitForFreshSnapshotAsync(cache, app, before, timeout.Token);
+        var refreshed = await GetCompilationAsync(after, "App", timeout.Token);
+        Assert.NotNull(refreshed.GetTypeByMetadataName("Later"));
+        Assert.DoesNotContain(refreshed.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+    }
+
     [Fact]
     public async Task WindowsProjectLoadsWithAnUppercaseExtension()
     {
@@ -555,12 +705,13 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         return projectPath;
     }
 
-    private SolutionWorkspaceCache CreateWorkspaceCache(int capacity = SolutionWorkspaceCache.DefaultCapacity)
+    private SolutionWorkspaceCache CreateWorkspaceCache(
+        int capacity = SolutionWorkspaceCache.DefaultCapacity, Func<string, FileSystemWatcher>? watcherFactory = null)
     {
         MsBuildBootstrap.Register();
         var trust = CreateTrustStore(Path.Combine(root, "trust.json"));
         trust.Trust(root, persist: false);
-        return new SolutionWorkspaceCache(NullLogger<SolutionWorkspaceCache>.Instance, trust, capacity);
+        return new SolutionWorkspaceCache(NullLogger<SolutionWorkspaceCache>.Instance, trust, capacity, watcherFactory);
     }
 
     private static SolutionTrustStore CreateTrustStore(string path)
@@ -588,5 +739,10 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         var compilation = await project.GetCompilationAsync(cancellationToken);
         Assert.NotNull(compilation);
         return compilation;
+    }
+
+    private sealed class TestFileSystemWatcher(string path) : FileSystemWatcher(path)
+    {
+        public void ReportError(Exception exception) => OnError(new ErrorEventArgs(exception));
     }
 }

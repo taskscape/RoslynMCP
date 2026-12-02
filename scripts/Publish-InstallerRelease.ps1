@@ -185,6 +185,14 @@ if ($files[0].Name -cne $installerName -or $files[1].Name -cne $checksumName -or
     throw "Expected a verified installer '$installerName' and its SHA-256 manifest."
 }
 
+$installerHash = (Get-FileHash -LiteralPath $files[0].FullName -Algorithm SHA256).Hash
+$manifest = Get-Content -LiteralPath $files[1].FullName -Raw
+if ($manifest -notmatch '\A(?<digest>[0-9a-f]{64}) [ *](?<filename>[^\r\n]+)(?:\r?\n)?\z' -or
+    $Matches.digest -ine $installerHash -or $Matches.filename -cne $installerName)
+{
+    throw "The SHA-256 manifest '$checksumName' must contain the installer digest and filename."
+}
+
 $tagExists = Test-ReleaseTag -Release $release
 if ($null -eq $release)
 {

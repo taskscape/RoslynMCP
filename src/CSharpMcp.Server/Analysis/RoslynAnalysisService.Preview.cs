@@ -26,6 +26,11 @@ internal sealed partial class RoslynAnalysisService
     private const int MaximumPreviewTextPerPage = 32_000;
     private const int MaximumSingleEditText = 16_000;
     private const int MaximumManualSignatureReferences = 50;
+    private static readonly StringComparer PhysicalFilePathComparer = OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+    private static readonly SymbolDisplayFormat SignatureTypeArgumentFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
     private readonly ConcurrentDictionary<string, DiagnosticBaseline> diagnosticBaselines = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -105,9 +110,12 @@ internal sealed partial class RoslynAnalysisService
             .SelectMany(change => change.GetChangedDocuments())
             .Distinct()
             .ToArray();
-        var documentMoves = GetDocumentMoves(snapshot.Solution, changedSolution, changedDocumentIds);
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changedDocumentIds, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
+        var documentMoves = GetDocumentMoves(snapshot.Solution, changedSolution, changedDocumentIds)
+            .Where(move => !page.LinkedFileConflicts.Any(conflict =>
+                PhysicalFilePathComparer.Equals(conflict.File, Path.GetFullPath(move.OldFile))))
+            .ToArray();
         var affectedProjectIds = changedDocumentIds.Select(id => id.ProjectId).ToHashSet();
 
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
@@ -177,7 +185,7 @@ internal sealed partial class RoslynAnalysisService
             newName,
             options = new { renameInStrings, renameInComments, renameOverloads, renameFile },
             relatedSymbols = relatedDescriptors,
-            changedDocuments = changedDocumentIds.Length,
+            changedDocuments = page.Documents.Count,
             totalChanges = page.TotalChanges,
             pageOffset,
             nextCursor = page.HasMore
@@ -199,8 +207,9 @@ internal sealed partial class RoslynAnalysisService
                 existingMembersWithNewName = containingConflict,
                 roslynConflictAnnotations,
                 introducedDiagnostics = introduced,
+                page.LinkedFileConflicts,
                 hasPotentialConflict = containingConflict.Length > 0 || roslynConflictAnnotations.Count > 0 ||
-                    introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
+                    page.LinkedFileConflicts.Count > 0 || introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
             appliedToDisk = false
         };
@@ -286,6 +295,7 @@ internal sealed partial class RoslynAnalysisService
             .Select(parameter => parameter.Identifier.ValueText)
             .ToHashSet(StringComparer.Ordinal);
         var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>>();
+        var unsupportedDeclarations = new List<(Document Document, Location Location)>();
 
         for (var methodIndex = 0; methodIndex < relatedMethods.Length; methodIndex++)
         {
@@ -296,6 +306,7 @@ internal sealed partial class RoslynAnalysisService
                 {
                     BaseMethodDeclarationSyntax baseMethod => baseMethod.ParameterList,
                     LocalFunctionStatementSyntax localFunction => localFunction.ParameterList,
+                    TypeDeclarationSyntax type when relatedMethods[methodIndex].MethodKind == MethodKind.Constructor => type.ParameterList,
                     _ => null
                 };
                 var document = snapshot.Solution.GetDocument(syntaxReference.SyntaxTree);
@@ -304,16 +315,26 @@ internal sealed partial class RoslynAnalysisService
                     continue;
                 }
 
+                if (declaration is RecordDeclarationSyntax)
+                {
+                    unsupportedDeclarations.Add((document, parameterList.GetLocation()));
+                    continue;
+                }
+
                 AddSignatureChange(changesByDocument, document.Id, parameterList.Span, new SignatureEdit(methodIndex));
             }
+        }
+
+        if (unsupportedDeclarations.Count > 0)
+        {
+            changesByDocument.Clear();
         }
 
         var manualReferences = new HashSet<(DocumentId Document, TextSpan Span)>();
         var removedArguments = new HashSet<(DocumentId Document, TextSpan Span)>();
         var duplicateEditsRemoved = 0;
         var trackedMethods = relatedMethods.Concat(relatedMethods
-                .Where(related => related.MethodKind != MethodKind.LocalFunction)
-                .SelectMany(related => related.ContainingType.GetMembers(related.Name).OfType<IMethodSymbol>())
+                .SelectMany(GetSignatureLookupCandidates)
                 .Where(overload => !relatedMethods.Any(related => SignatureMethodsMatch(overload, related))))
             .Distinct<IMethodSymbol>(SymbolEqualityComparer.Default)
             .ToArray();
@@ -384,7 +405,7 @@ internal sealed partial class RoslynAnalysisService
             changedSolution = changedSolution.WithDocumentSyntaxRoot(documentId, changedRoot);
         }
 
-        var bindingChanges = await FindSignatureBindingChangesAsync(changedSolution, changesByDocument, trackedMethods,
+        var bindingChanges = await FindSignatureBindingChangesAsync(changedSolution, changesByDocument,
             cancellationToken).ConfigureAwait(false);
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changesByDocument.Keys, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
@@ -409,8 +430,20 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var manualReviewLocations = new List<SourcePosition>();
+        var unsupportedDeclarationReviews = new List<object>();
+        foreach (var (document, location) in unsupportedDeclarations.Take(MaximumManualSignatureReferences))
+        {
+            var position = await CreatePositionAsync(document, location, cancellationToken).ConfigureAwait(false);
+            manualReviewLocations.Add(position);
+            unsupportedDeclarationReviews.Add(new
+            {
+                location = position,
+                reason = "Changing a positional record constructor requires reviewing the synthesized properties and deconstruction contract."
+            });
+        }
+
         var bindingReviewLocations = new List<object>();
-        foreach (var change in bindingChanges.Take(MaximumManualSignatureReferences))
+        foreach (var change in bindingChanges.Take(MaximumManualSignatureReferences - manualReviewLocations.Count))
         {
             var document = snapshot.Solution.GetDocument(change.DocumentId)!;
             var tree = await document.GetSyntaxTreeAsync(cancellationToken).ConfigureAwait(false);
@@ -421,8 +454,10 @@ internal sealed partial class RoslynAnalysisService
             {
                 location,
                 originalTarget = SymbolResolver.GetStableId(trackedMethods[change.MethodIndex]),
-                actualTarget = change.ActualTarget is { } actual ? SymbolResolver.GetStableId(actual) : null,
-                status = change.ActualTarget is not null ? "rebound" : "unresolved",
+                actualTarget = change.ActualTarget is { } actual ? SymbolResolver.GetStableId(actual.OriginalDefinition) : null,
+                originalTypeArguments = FormatSignatureTypeArguments(change.OriginalTarget),
+                actualTypeArguments = change.ActualTarget is { } target ? FormatSignatureTypeArguments(target) : [],
+                status = change.Status,
                 candidateReason = change.CandidateReason.ToString()
             });
         }
@@ -465,11 +500,14 @@ internal sealed partial class RoslynAnalysisService
             {
                 introducedDiagnostics = introduced,
                 manualReviewLocations,
-                manualReviewCount = removedArguments.Count + manualReferences.Count + bindingChanges.Count,
+                unsupportedDeclarations = unsupportedDeclarationReviews,
+                page.LinkedFileConflicts,
+                manualReviewCount = removedArguments.Count + manualReferences.Count + bindingChanges.Count + unsupportedDeclarations.Count,
                 removedArgumentReviewCount = removedArguments.Count,
                 bindingChangeCount = bindingChanges.Count,
                 bindingChanges = bindingReviewLocations,
                 hasPotentialConflict = removedArguments.Count > 0 || manualReferences.Count > 0 || bindingChanges.Count > 0 ||
+                    unsupportedDeclarations.Count > 0 || page.LinkedFileConflicts.Count > 0 ||
                     introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
             duplicateEditsRemoved,
@@ -530,12 +568,7 @@ internal sealed partial class RoslynAnalysisService
             return null;
         }
 
-        var (calledMethod, boundArguments) = model.GetOperation(call, cancellationToken) switch
-        {
-            IInvocationOperation invocation => (invocation.TargetMethod, invocation.Arguments),
-            IObjectCreationOperation creation => (creation.Constructor, creation.Arguments),
-            _ => (null, ImmutableArray<IArgumentOperation>.Empty)
-        };
+        var (calledMethod, boundArguments) = GetSignatureOperation(model, call, cancellationToken);
         if (calledMethod is null)
         {
             return null;
@@ -549,8 +582,8 @@ internal sealed partial class RoslynAnalysisService
 
         if (methodIndex >= editedMethodCount)
         {
-            // Existing calls to sibling overloads can also change target when a signature changes.
-            return new SignatureCallSite(argumentList.Span, methodIndex, false, [], []);
+            // Existing calls to other applicable declarations can also change target.
+            return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, false, [], []);
         }
 
         var explicitArguments = boundArguments
@@ -589,7 +622,59 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return new SignatureCallSite(argumentList.Span, methodIndex, true, bindings, removedArguments);
+        return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, true, bindings, removedArguments);
+    }
+
+    private static IEnumerable<IMethodSymbol> GetSignatureLookupCandidates(IMethodSymbol method)
+    {
+        if (method.MethodKind == MethodKind.LocalFunction)
+        {
+            yield break;
+        }
+
+        var containingType = method.ContainingType;
+        var lookupTypes = new List<INamedTypeSymbol> { containingType };
+        if (method.MethodKind == MethodKind.Ordinary)
+        {
+            for (var baseType = containingType.BaseType; baseType is not null; baseType = baseType.BaseType)
+            {
+                lookupTypes.Add(baseType);
+            }
+
+            if (containingType.TypeKind == TypeKind.Interface)
+            {
+                lookupTypes.AddRange(containingType.AllInterfaces);
+            }
+        }
+
+        foreach (var type in lookupTypes)
+        {
+            foreach (var candidate in type.GetMembers(method.Name).OfType<IMethodSymbol>())
+            {
+                yield return candidate.OriginalDefinition;
+            }
+        }
+    }
+
+    private static (IMethodSymbol? Method, ImmutableArray<IArgumentOperation> Arguments) GetSignatureOperation(
+        SemanticModel model, SyntaxNode call, CancellationToken cancellationToken) =>
+        model.GetOperation(call, cancellationToken) switch
+        {
+            IInvocationOperation invocation => (invocation.TargetMethod, invocation.Arguments),
+            IObjectCreationOperation creation => (creation.Constructor, creation.Arguments),
+            _ => (null, [])
+        };
+
+    private static string[] FormatSignatureTypeArguments(IMethodSymbol method) =>
+        method.TypeArguments.Select(type => type.ToDisplayString(SignatureTypeArgumentFormat)).ToArray();
+
+    private static bool SignatureTypeArgumentsMatch(IMethodSymbol before, IMethodSymbol after)
+    {
+        return before.TypeArguments.Length == after.TypeArguments.Length &&
+            before.TypeArguments.Zip(after.TypeArguments).All(pair =>
+                SymbolEqualityComparer.IncludeNullability.Equals(pair.First, pair.Second) ||
+                Equals(pair.First.ContainingAssembly?.Identity, pair.Second.ContainingAssembly?.Identity) &&
+                pair.First.ToDisplayString(SignatureTypeArgumentFormat) == pair.Second.ToDisplayString(SignatureTypeArgumentFormat));
     }
 
     private static bool SignatureMethodsMatch(IMethodSymbol candidate, IMethodSymbol related)
@@ -706,7 +791,6 @@ internal sealed partial class RoslynAnalysisService
     private static async Task<IReadOnlyList<SignatureBinding>> FindSignatureBindingChangesAsync(
         Solution solution,
         IReadOnlyDictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>> changesByDocument,
-        IReadOnlyList<IMethodSymbol> trackedMethods,
         CancellationToken cancellationToken)
     {
         var declarations = new Dictionary<int, List<IMethodSymbol>>();
@@ -727,7 +811,8 @@ internal sealed partial class RoslynAnalysisService
                         declarations.Add(edit.MethodIndex, updatedDeclarations);
                     }
 
-                    if (parent is not null && model?.GetDeclaredSymbol(parent, cancellationToken) is IMethodSymbol declaration)
+                    if (parent is not null && model is not null &&
+                        GetAdjustedSignatureDeclaration(model, parent, cancellationToken) is { } declaration)
                     {
                         updatedDeclarations.Add(declaration);
                     }
@@ -740,16 +825,53 @@ internal sealed partial class RoslynAnalysisService
                         continue;
                     }
 
-                    var binding = parent is null ? default : model?.GetSymbolInfo(parent, cancellationToken) ?? default;
-                    bindings.Add(new SignatureBinding(documentId, span, edit.MethodIndex, binding.Symbol as IMethodSymbol, binding.CandidateReason));
+                    var target = parent is not null && model is not null
+                        ? GetSignatureOperation(model, parent, cancellationToken).Method
+                        : null;
+                    var candidateReason = target is null && parent is not null && model is not null
+                        ? model.GetSymbolInfo(parent, cancellationToken).CandidateReason
+                        : CandidateReason.None;
+                    bindings.Add(new SignatureBinding(documentId, span, edit.MethodIndex, edit.CallSite.OriginalTarget, target, candidateReason));
                 }
             }
         }
 
-        return bindings.Where(binding => binding.ActualTarget is not { } target ||
-            (declarations.TryGetValue(binding.MethodIndex, out var updatedDeclarations)
-                ? !updatedDeclarations.Any(declaration => SignatureMethodsMatch(target, declaration))
-                : !SignatureMethodsMatch(target, trackedMethods[binding.MethodIndex]))).ToArray();
+        var changes = new List<SignatureBinding>();
+        foreach (var binding in bindings)
+        {
+            if (binding.ActualTarget is not { } target)
+            {
+                changes.Add(binding with { Status = "unresolved" });
+                continue;
+            }
+
+            var matchesDeclaration = declarations.TryGetValue(binding.MethodIndex, out var updatedDeclarations)
+                ? updatedDeclarations.Any(declaration => SignatureMethodsMatch(target, declaration))
+                : SignatureMethodsMatch(target, binding.OriginalTarget);
+            if (!matchesDeclaration)
+            {
+                changes.Add(binding with { Status = "rebound" });
+            }
+            else if (!SignatureTypeArgumentsMatch(binding.OriginalTarget, target))
+            {
+                changes.Add(binding with { Status = "type-arguments-changed" });
+            }
+        }
+
+        return changes;
+    }
+
+    private static IMethodSymbol? GetAdjustedSignatureDeclaration(
+        SemanticModel model, SyntaxNode declaration, CancellationToken cancellationToken)
+    {
+        return model.GetDeclaredSymbol(declaration, cancellationToken) switch
+        {
+            IMethodSymbol method => method,
+            INamedTypeSymbol type when declaration is TypeDeclarationSyntax =>
+                type.InstanceConstructors.FirstOrDefault(constructor => constructor.DeclaringSyntaxReferences.Any(reference =>
+                    reference.SyntaxTree == declaration.SyntaxTree && reference.Span == declaration.Span)),
+            _ => null
+        };
     }
 
     private static async Task<RefactorEditPage> CreateRefactorEditPageAsync(
@@ -763,15 +885,20 @@ internal sealed partial class RoslynAnalysisService
         var maximumResults = BoundLimit(maxResults);
         var changes = new List<object>();
         var documents = new List<object>();
+        var linkedFileConflicts = new List<RefactorLinkedFileConflict>();
         var totalChanges = 0;
         var omittedOversizedEdits = 0;
         var remainingText = MaximumPreviewTextPerPage;
         var pageFull = false;
-        foreach (var original in changedDocumentIds.Select(originalSolution.GetDocument).OfType<Document>()
-                     .OrderBy(document => document.FilePath, StringComparer.OrdinalIgnoreCase)
-                     .ThenBy(document => document.Project.FilePath, StringComparer.OrdinalIgnoreCase)
-                     .ThenBy(document => document.Id.Id))
+        var documentsByPhysicalFile = changedDocumentIds.Select(originalSolution.GetDocument).OfType<Document>()
+            .OrderBy(document => document.FilePath, PhysicalFilePathComparer)
+            .ThenBy(document => document.Project.FilePath, PhysicalFilePathComparer)
+            .ThenBy(document => document.Id.Id)
+            .GroupBy(document => document.FilePath is { } path ? Path.GetFullPath(path) : document.Id.Id.ToString("D"),
+                PhysicalFilePathComparer);
+        foreach (var sameFile in documentsByPhysicalFile)
         {
+            var original = sameFile.First();
             var changed = changedSolution.GetDocument(original.Id)
                 ?? throw new InvalidOperationException("The refactor removed a changed document.");
             var originalText = await original.GetTextAsync(cancellationToken).ConfigureAwait(false);
@@ -779,6 +906,20 @@ internal sealed partial class RoslynAnalysisService
             var documentChanges = (await changed.GetTextChangesAsync(original, cancellationToken).ConfigureAwait(false))
                 .OrderBy(change => change.Span.Start)
                 .ToArray();
+            if (sameFile.Skip(1).Any())
+            {
+                var (mergedChanges, conflict) = await MergeLinkedFileChangesAsync(
+                    sameFile.Skip(1), changedSolution, originalText, changedText, documentChanges, cancellationToken).ConfigureAwait(false);
+                if (conflict is not null)
+                {
+                    linkedFileConflicts.Add(new RefactorLinkedFileConflict(sameFile.Key, conflict));
+                    continue;
+                }
+
+                documentChanges = mergedChanges;
+                changedText = originalText.WithChanges(documentChanges);
+            }
+
             documents.Add(new
             {
                 projectId = original.Project.Id.Id,
@@ -811,7 +952,43 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return new RefactorEditPage(changes, documents, totalChanges, pageOffset + changes.Count, omittedOversizedEdits);
+        return new RefactorEditPage(changes, documents, totalChanges, pageOffset + changes.Count, omittedOversizedEdits, linkedFileConflicts);
+    }
+
+    private static async Task<(TextChange[] Changes, string? Conflict)> MergeLinkedFileChangesAsync(
+        IEnumerable<Document> linkedDocuments,
+        Solution changedSolution,
+        SourceText originalText,
+        SourceText changedText,
+        IReadOnlyList<TextChange> documentChanges,
+        CancellationToken cancellationToken)
+    {
+        var mergedChanges = documentChanges.ToHashSet();
+        foreach (var linkedOriginal in linkedDocuments)
+        {
+            var linkedOriginalText = await linkedOriginal.GetTextAsync(cancellationToken).ConfigureAwait(false);
+            if (!originalText.ContentEquals(linkedOriginalText))
+            {
+                return ([], "Linked documents have different source snapshots.");
+            }
+
+            var linkedChanged = changedSolution.GetDocument(linkedOriginal.Id)
+                ?? throw new InvalidOperationException("The refactor removed a linked document.");
+            var linkedChangedText = await linkedChanged.GetTextAsync(cancellationToken).ConfigureAwait(false);
+            if (!changedText.ContentEquals(linkedChangedText))
+            {
+                mergedChanges.UnionWith(await linkedChanged.GetTextChangesAsync(linkedOriginal, cancellationToken).ConfigureAwait(false));
+            }
+        }
+
+        var ordered = mergedChanges.OrderBy(change => change.Span.Start).ToArray();
+        if (ordered.Zip(ordered.Skip(1)).Any(pair =>
+                pair.First.Span.Start == pair.Second.Span.Start || pair.First.Span.End > pair.Second.Span.Start))
+        {
+            return ([], "Linked documents require overlapping edits.");
+        }
+
+        return (ordered, null);
     }
 
     private static object CreateTextEdit(Document document, TextChange change, SourceText originalText, bool oversized)
@@ -836,8 +1013,7 @@ internal sealed partial class RoslynAnalysisService
     private static IReadOnlyList<DocumentMove> GetDocumentMoves(
         Solution originalSolution, Solution changedSolution, IEnumerable<DocumentId> changedDocumentIds)
     {
-        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var moves = new Dictionary<string, DocumentMove>(pathComparer);
+        var moves = new Dictionary<string, DocumentMove>(PhysicalFilePathComparer);
         foreach (var documentId in changedDocumentIds)
         {
             var original = originalSolution.GetDocument(documentId);
@@ -860,7 +1036,7 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return moves.Values.OrderBy(move => move.OldFile, pathComparer).ToArray();
+        return moves.Values.OrderBy(move => move.OldFile, PhysicalFilePathComparer).ToArray();
     }
 
     /// <summary>
@@ -1215,7 +1391,7 @@ internal sealed partial class RoslynAnalysisService
                 compilation, project, analyzers, includeSuppressed: false, cancellationToken).ConfigureAwait(false);
 
             var semanticModels = new Dictionary<SyntaxTree, SemanticModel>();
-            foreach (var diagnostic in diagnostics.Where(diagnostic => diagnostic.Severity >= minimumSeverity))
+            foreach (var (diagnostic, _) in diagnostics.Where(item => item.Diagnostic.Severity >= minimumSeverity))
             {
                 var location = diagnostic.Location;
                 var lineSpan = location.GetLineSpan();
@@ -1349,7 +1525,8 @@ internal sealed partial class RoslynAnalysisService
         IReadOnlyList<object> Documents,
         int TotalChanges,
         int NextOffset,
-        int OmittedOversizedEdits)
+        int OmittedOversizedEdits,
+        IReadOnlyList<RefactorLinkedFileConflict> LinkedFileConflicts)
     {
         public bool HasMore => NextOffset < TotalChanges;
 
@@ -1358,9 +1535,12 @@ internal sealed partial class RoslynAnalysisService
 
     private sealed record DocumentMove(string OldFile, string NewFile);
 
+    private sealed record RefactorLinkedFileConflict(string File, string Reason);
+
     private sealed record SignatureCallSite(
         TextSpan Span,
         int MethodIndex,
+        IMethodSymbol OriginalTarget,
         bool Rewrite,
         IReadOnlyList<SignatureArgumentBinding> Bindings,
         IReadOnlyList<TextSpan> RemovedArgumentsRequiringReview);
@@ -1376,8 +1556,10 @@ internal sealed partial class RoslynAnalysisService
         DocumentId DocumentId,
         TextSpan Span,
         int MethodIndex,
+        IMethodSymbol OriginalTarget,
         IMethodSymbol? ActualTarget,
-        CandidateReason CandidateReason);
+        CandidateReason CandidateReason,
+        string? Status = null);
 
     private sealed record DiagnosticBaseline(
         string Token,

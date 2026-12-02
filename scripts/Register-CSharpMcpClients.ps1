@@ -201,11 +201,25 @@ function Register-Client
     $existing = $lookup.Result
     if ($existing.ExitCode -eq 0)
     {
-        $stillOwned = ($previouslyOwned -or $awaitingVerification) -and
-            (Test-InstalledServerRegistration -Output $existing.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName)
+        $ownership = if ($previouslyOwned -or $awaitingVerification) {
+            Get-InstalledServerRegistrationStatus -Output $existing.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName
+        }
+        if ($ownership -eq 'unreadable')
+        {
+            return [pscustomobject]@{
+                Client = $ClientName
+                CommandFound = $true
+                Status = 'verification-deferred'
+                InstalledByInstaller = $previouslyOwned
+                AwaitingVerification = $awaitingVerification
+                ExpectedConfiguration = $expectedConfiguration
+                Details = 'The client configuration could not be read. Ownership is retained for the next verification attempt.'
+            }
+        }
+        $stillOwned = $ownership -eq 'match'
         $details = if (($previouslyOwned -or $awaitingVerification) -and -not $stillOwned) {
             if ($null -eq $expectedConfiguration) { 'The legacy registration was preserved because its original settings were never recorded.' }
-            else { 'The registration was preserved because its current settings could not be matched to the installer configuration.' }
+            else { 'The registration was preserved because its current settings differ from the installer configuration.' }
         }
         else { 'An existing csharp_roslyn registration was preserved unchanged.' }
         return [pscustomobject]@{
@@ -279,7 +293,7 @@ function Register-Client
     $registration = Invoke-ExternalCommand -Command $command -Arguments $arguments -UseUserScope
     $verification = Get-ClientRegistration -Command $command -ClientName $ClientName -VerifyAdd
     if ($verification.Result.ExitCode -eq 0 -and
-        (Test-InstalledServerRegistration -Output $verification.Result.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName))
+        (Get-InstalledServerRegistrationStatus -Output $verification.Result.StandardOutput -ExpectedConfiguration $expectedConfiguration -Client $ClientName) -eq 'match')
     {
         return [pscustomobject]@{
             Client = $ClientName

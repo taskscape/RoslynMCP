@@ -307,10 +307,15 @@ function Get-ClaudeClientConfiguration
     $types = @($Output -match '^[ \t]*type:')
     $arguments = @($Output -match '^[ \t]*args:')
     $environments = @($Output -match '^[ \t]*environment:')
+    if (($scopes.Count -eq 1 -and $scopes[0] -match '^[ \t]*scope:[ \t]*(?:local|project)(?:[ \t]|$)') -or
+        ($types.Count -eq 1 -and $types[0] -match '^[ \t]*type:[ \t]*(?:http|sse)[ \t]*$') -or
+        ($arguments.Count -eq 1 -and $arguments[0] -match '^[ \t]*args:[ \t]*\S'))
+    {
+        return [pscustomobject]@{ Customized = $true }
+    }
     if ($commands.Count -ne 1 -or $scopes.Count -ne 1 -or $types.Count -ne 1 -or $arguments.Count -ne 1 -or
         $environments.Count -ne 1 -or $types[0] -notmatch '^[ \t]*type:[ \t]*stdio[ \t]*$' -or
         $scopes[0] -notmatch '^[ \t]*scope:[ \t]*(?:user|global)(?:[ \t]+config)?(?:[ \t]+\([^)]*\))?[ \t]*$' -or
-        $arguments[0] -notmatch '^[ \t]*args:[ \t]*$' -or
         $environments[0] -notmatch '^([ \t]*)environment:[ \t]*$')
     {
         return
@@ -328,6 +333,7 @@ function Get-ClaudeClientConfiguration
     }
 
     return [pscustomobject]@{
+        Customized = $false
         Command = ($commands[0] -replace '^[ \t]*command:[ \t]*', '').Trim().Trim('"')
         Scope = 'user'
         Arguments = @()
@@ -342,16 +348,24 @@ function Get-CodexClientConfiguration
     try { $configuration = ($Output -join "`n") | ConvertFrom-Json -ErrorAction Stop }
     catch { return }
     if ($null -eq $configuration -or -not $configuration.PSObject.Properties['transport'] -or
-        -not $configuration.PSObject.Properties['enabled'] -or -not $configuration.enabled)
+        -not $configuration.PSObject.Properties['enabled'] -or $configuration.enabled -isnot [bool])
     {
         return
     }
 
     $transport = $configuration.transport
-    if ($null -eq $transport -or -not $transport.PSObject.Properties['type'] -or $transport.type -cne 'stdio' -or
-        -not $transport.PSObject.Properties['command'] -or -not $transport.PSObject.Properties['args'] -or
-        -not $transport.PSObject.Properties['env'] -or
+    if ($null -eq $transport -or -not $transport.PSObject.Properties['type'] -or $transport.type -isnot [string])
+    {
+        return
+    }
+    if (-not $configuration.enabled -or $transport.type -cne 'stdio' -or
         ($configuration.PSObject.Properties['scope'] -and $configuration.scope -ne 'user'))
+    {
+        return [pscustomobject]@{ Customized = $true }
+    }
+    if (-not $transport.PSObject.Properties['command'] -or $transport.command -isnot [string] -or
+        -not $transport.PSObject.Properties['args'] -or $transport.args -isnot [array] -or
+        -not $transport.PSObject.Properties['env'] -or ($null -ne $transport.env -and $transport.env -isnot [pscustomobject]))
     {
         return
     }
@@ -359,15 +373,19 @@ function Get-CodexClientConfiguration
     # Keep registrations that were disabled, scoped, or customized after setup.
     foreach ($key in @('enabled_tools', 'disabled_tools', 'startup_timeout_sec', 'tool_timeout_sec', 'disabled_reason'))
     {
-        if ($configuration.PSObject.Properties[$key] -and $null -ne $configuration.$key) { return }
+        if ($configuration.PSObject.Properties[$key] -and $null -ne $configuration.$key)
+        {
+            return [pscustomobject]@{ Customized = $true }
+        }
     }
     if (($transport.PSObject.Properties['cwd'] -and $null -ne $transport.cwd) -or
-        ($transport.PSObject.Properties['env_vars'] -and @($transport.env_vars).Count -gt 0))
+        ($transport.PSObject.Properties['env_vars'] -and $null -ne $transport.env_vars -and @($transport.env_vars).Count -gt 0))
     {
-        return
+        return [pscustomobject]@{ Customized = $true }
     }
 
     return [pscustomobject]@{
+        Customized = $false
         Command = $transport.command
         Scope = 'user' # The lookup runs outside any project, in the system directory.
         Arguments = $transport.args
@@ -375,7 +393,126 @@ function Get-CodexClientConfiguration
     }
 }
 
-function Test-InstalledServerRegistration
+function ConvertFrom-CodexTomlKeyOrString
+{
+    param([string] $Literal)
+
+    if ($Literal.StartsWith("'''")) { return $Literal.Substring(3, $Literal.Length - 6) }
+    if ($Literal.StartsWith('"'))
+    {
+        # TOML basic strings in Codex's generated entry use JSON-compatible
+        # escapes. Unsupported forms cannot establish installer ownership.
+        return (('{"value":' + $Literal + '}') | ConvertFrom-Json -ErrorAction Stop).value
+    }
+    if ($Literal.StartsWith("'")) { return $Literal.Substring(1, $Literal.Length - 2) }
+    return $Literal
+}
+
+function Get-CodexUserRegistrationStatus
+{
+    param([psobject] $ExpectedConfiguration)
+
+    $codexDirectory = $env:CODEX_HOME
+    if ([string]::IsNullOrWhiteSpace($codexDirectory))
+    {
+        $codexDirectory = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex'
+    }
+    try
+    {
+        if (-not [System.IO.Path]::IsPathRooted($codexDirectory)) { return 'unreadable' }
+        $configuration = [System.IO.File]::ReadAllText((Join-Path $codexDirectory 'config.toml'))
+    }
+    catch
+    {
+        return 'unreadable'
+    }
+
+    # mcp get omits settings such as required. Verify the small TOML shape
+    # written by mcp add before trusting its JSON projection for ownership.
+    # Mask comments and multiline string values so a header in a value never
+    # looks like a table. Retain single-line strings for quoted table keys.
+    $tokens = @'
+(?xs)
+(?<multiline> """(?:\\[\s\S]|(?!"{3})[^\\])*"{3,5} | '''(?:(?!'{3})[\s\S])*'{3,5} )
+| "(?:\\.|[^"\\\r\n])*"
+| '[^'\r\n]*'
+| (?<comment>\#[^\r\n]*)
+'@
+    try
+    {
+        $configuration = [regex]::Replace($configuration, $tokens, {
+            param($token)
+            if ($token.Groups['comment'].Success) { return '' }
+            if ($token.Groups['multiline'].Success -and $token.Value.IndexOfAny([char[]] @(10, 13)) -ge 0) { return '<multiline>' }
+            return $token.Value
+        }, [Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(2))
+    }
+    catch
+    {
+        return 'unreadable'
+    }
+
+    $targetTable = ''
+    $hasCommand = $false
+    $hasEnvironment = $false
+    $expectedEnvironment = $ExpectedConfiguration.Environment.PSObject.Properties['CSHARPMCP_TOOL_GROUPS']
+    $singleLineString = '"(?:\\.|[^"\\])*"|''[^'']*'''
+    $stringPattern = "'''(?:(?!'{3}).)*'{3,5}|$singleLineString"
+    $keyPattern = "[A-Za-z0-9_-]+|$singleLineString"
+    foreach ($rawLine in ($configuration -split '\r?\n'))
+    {
+        $line = $rawLine.Trim()
+        if ($line.Length -eq 0) { continue }
+        if ($line -cmatch '^\[(?<array>\[)?[ \t]*(?<key>.+?)[ \t]*\](?(array)\])$')
+        {
+            $tableKey = $Matches['key']
+            $isArrayTable = $Matches.ContainsKey('array')
+            if ($tableKey -cnotmatch "^(?:$keyPattern)(?:[ \t]*\.[ \t]*(?:$keyPattern))*$") { continue }
+
+            $targetTable = ''
+            try
+            {
+                $parts = @([regex]::Matches($tableKey, $keyPattern) | ForEach-Object { ConvertFrom-CodexTomlKeyOrString $_.Value })
+            }
+            catch { return 'unreadable' }
+            if ($parts.Count -lt 2 -or $parts[0] -cne 'mcp_servers' -or $parts[1] -cne 'csharp_roslyn') { continue }
+
+            if (-not $isArrayTable -and $parts.Count -eq 2) { $targetTable = 'server' }
+            elseif (-not $isArrayTable -and $parts.Count -eq 3 -and $parts[2] -ceq 'env' -and $null -ne $expectedEnvironment)
+            {
+                $targetTable = 'environment'
+            }
+            else { return 'changed' }
+            continue
+        }
+
+        switch ($targetTable)
+        {
+            'server' {
+                if ($hasCommand -or $line -cnotmatch "^command[ \t]*=[ \t]*(?<value>$stringPattern)$") { return 'changed' }
+                try { $command = ConvertFrom-CodexTomlKeyOrString $Matches['value'] }
+                catch { return 'unreadable' }
+                if ($command -ine $ExpectedConfiguration.Command) { return 'changed' }
+                $hasCommand = $true
+            }
+            'environment' {
+                if ($hasEnvironment -or $line -cnotmatch "^CSHARPMCP_TOOL_GROUPS[ \t]*=[ \t]*(?<value>$stringPattern)$")
+                {
+                    return 'changed'
+                }
+                try { $toolGroups = ConvertFrom-CodexTomlKeyOrString $Matches['value'] }
+                catch { return 'unreadable' }
+                if ($toolGroups -cne $expectedEnvironment.Value) { return 'changed' }
+                $hasEnvironment = $true
+            }
+        }
+    }
+
+    if (-not $hasCommand -or ($null -ne $expectedEnvironment) -ne $hasEnvironment) { return 'unreadable' }
+    return 'match'
+}
+
+function Get-InstalledServerRegistrationStatus
 {
     param(
         [string[]] $Output,
@@ -383,28 +520,30 @@ function Test-InstalledServerRegistration
         [string] $Client
     )
 
-    if ($null -eq $ExpectedConfiguration) { return $false }
+    if ($null -eq $ExpectedConfiguration) { return 'changed' }
     $current = if ($Client -eq 'Codex') { Get-CodexClientConfiguration -Output $Output }
         else { Get-ClaudeClientConfiguration -Output $Output }
-    if ($null -eq $current -or $current.Command -ine $ExpectedConfiguration.Command -or
+    if ($null -eq $current) { return 'unreadable' }
+    if ($current.Customized -or $current.Command -ine $ExpectedConfiguration.Command -or
         $current.Scope -ne $ExpectedConfiguration.Scope -or @($current.Arguments).Count -ne 0)
     {
-        return $false
+        return 'changed'
     }
 
     $currentEnvironment = if ($null -ne $current.Environment) { $current.Environment.PSObject.Properties }
     $expectedEnvironment = $ExpectedConfiguration.Environment.PSObject.Properties
     if (@($expectedEnvironment).Count -ne @($currentEnvironment | Where-Object { $null -ne $_ }).Count)
     {
-        return $false
+        return 'changed'
     }
 
     foreach ($entry in $expectedEnvironment)
     {
         $actual = $current.Environment.PSObject.Properties[$entry.Name]
-        if ($null -eq $actual -or $actual.Name -cne $entry.Name -or $actual.Value -cne $entry.Value) { return $false }
+        if ($null -eq $actual -or $actual.Name -cne $entry.Name -or $actual.Value -cne $entry.Value) { return 'changed' }
     }
-    return $true
+    if ($Client -eq 'Codex') { return (Get-CodexUserRegistrationStatus -ExpectedConfiguration $ExpectedConfiguration) }
+    return 'match'
 }
 
 function Test-PendingClientRegistration

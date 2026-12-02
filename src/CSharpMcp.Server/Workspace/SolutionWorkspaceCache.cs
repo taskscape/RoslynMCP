@@ -23,6 +23,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
     private readonly ILogger<SolutionWorkspaceCache> logger;
     private readonly SolutionTrustStore trustStore;
     private readonly int capacity;
+    private readonly Func<string, FileSystemWatcher> watcherFactory;
     private long accessSequence;
     private bool disposed;
 
@@ -34,12 +35,17 @@ internal sealed class SolutionWorkspaceCache : IDisposable
     {
     }
 
-    internal SolutionWorkspaceCache(ILogger<SolutionWorkspaceCache> logger, SolutionTrustStore trustStore, int capacity)
+    internal SolutionWorkspaceCache(
+        ILogger<SolutionWorkspaceCache> logger,
+        SolutionTrustStore trustStore,
+        int capacity,
+        Func<string, FileSystemWatcher>? watcherFactory = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
         this.logger = logger;
         this.trustStore = trustStore;
         this.capacity = capacity;
+        this.watcherFactory = watcherFactory ?? (directory => new FileSystemWatcher(directory));
     }
 
     /// <summary>
@@ -73,7 +79,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         var entry = AcquireEntry(inputPath, loadOptions);
         try
         {
-            var result = await entry.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var result = await entry.ReadAsync(currentRequest.Value, cancellationToken).ConfigureAwait(false);
             return result.Snapshot;
         }
         finally
@@ -102,7 +108,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         var entry = AcquireEntry(inputPath, loadOptions);
         try
         {
-            var result = await entry.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var result = await entry.ReadAsync(currentRequest.Value, cancellationToken).ConfigureAwait(false);
             lock (syncRoot)
             {
                 return new WorkspaceCacheHealth(
@@ -136,17 +142,12 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             if (!entries.TryGetValue(cacheKey, out var entry))
             {
-                entry = new WorkspaceEntry(fullPath, normalizedOptions, logger);
+                entry = new WorkspaceEntry(fullPath, normalizedOptions, logger, watcherFactory);
                 entries.Add(cacheKey, entry);
             }
 
             entry.LastAccess = ++accessSequence;
             entry.ActiveUsers++;
-            if (currentRequest.Value?.Pin(entry) == true)
-            {
-                entry.ActiveUsers++;
-            }
-
             TrimEntries();
             return entry;
         }
@@ -156,7 +157,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
     {
         lock (syncRoot)
         {
-            entry.ReleaseUser();
+            entry.ActiveUsers--;
             TrimEntries();
         }
     }
@@ -190,13 +191,24 @@ internal sealed class SolutionWorkspaceCache : IDisposable
 
     private sealed class WorkspaceRequest(SolutionWorkspaceCache owner, WorkspaceRequest? parent) : IDisposable
     {
-        private readonly HashSet<WorkspaceEntry> pinnedEntries = [];
+        private readonly Dictionary<WorkspaceEvaluation, WorkspaceEntry> pinnedEvaluations = [];
         private bool disposed;
 
-        public bool Pin(WorkspaceEntry entry) => !disposed && pinnedEntries.Add(entry);
+        public void Pin(WorkspaceEntry entry, WorkspaceEvaluation evaluation)
+        {
+            lock (owner.syncRoot)
+            {
+                if (!disposed && pinnedEvaluations.TryAdd(evaluation, entry))
+                {
+                    entry.ActiveUsers++;
+                    evaluation.Retain();
+                }
+            }
+        }
 
         public void Dispose()
         {
+            WorkspaceEvaluation[] evaluations;
             lock (owner.syncRoot)
             {
                 if (disposed)
@@ -206,13 +218,19 @@ internal sealed class SolutionWorkspaceCache : IDisposable
 
                 disposed = true;
                 owner.currentRequest.Value = parent;
-                foreach (var entry in pinnedEntries)
+                foreach (var entry in pinnedEvaluations.Values)
                 {
-                    entry.ReleaseUser();
+                    entry.ActiveUsers--;
                 }
 
-                pinnedEntries.Clear();
+                evaluations = pinnedEvaluations.Keys.ToArray();
+                pinnedEvaluations.Clear();
                 owner.TrimEntries();
+            }
+
+            foreach (var evaluation in evaluations)
+            {
+                evaluation.Release();
             }
         }
     }
@@ -274,24 +292,29 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         private readonly string rootPath;
         private readonly WorkspaceLoadOptions loadOptions;
         private readonly ILogger logger;
+        private readonly Func<string, FileSystemWatcher> watcherFactory;
         private readonly SemaphoreSlim loadGate = new(1, 1);
         private readonly object invalidationGate = new();
         private readonly Dictionary<string, FileSystemWatcher> watchers = new(StringComparer.OrdinalIgnoreCase);
-        private readonly List<WorkspaceEvaluation> retiredWorkspaces = [];
+        private readonly HashSet<FileSystemWatcher> failedWatchers = [];
         private Dictionary<string, InputFileStamp> inputStamps = new(StringComparer.OrdinalIgnoreCase);
+        private WatchInputs watchInputs = new(new HashSet<string>(StringComparer.OrdinalIgnoreCase), []);
         private WorkspaceEvaluation? workspace;
         private WorkspaceSnapshot? snapshot;
-        private InvalidationState invalidation = new(true, false, null, null, null);
+        private InvalidationState invalidation = new(true, null, null, null);
         private long reloadCount;
         private long incompleteLoadTimestamp;
         private TimeSpan lastLoadDuration;
+        private bool collectingCompileInputs;
         private bool disposed;
 
-        public WorkspaceEntry(string inputPath, WorkspaceLoadOptions loadOptions, ILogger logger)
+        public WorkspaceEntry(
+            string inputPath, WorkspaceLoadOptions loadOptions, ILogger logger, Func<string, FileSystemWatcher> watcherFactory)
         {
             this.inputPath = inputPath;
             this.loadOptions = loadOptions;
             this.logger = logger;
+            this.watcherFactory = watcherFactory;
 
             rootPath = Path.GetDirectoryName(inputPath)
                 ?? throw new InvalidOperationException("The workspace path has no parent directory.");
@@ -303,34 +326,18 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         public string InputPath => inputPath;
         public string RootPath => rootPath;
 
-        public void ReleaseUser()
-        {
-            if (--ActiveUsers == 0)
-            {
-                foreach (var retired in retiredWorkspaces)
-                {
-                    retired.Dispose();
-                }
-
-                retiredWorkspaces.Clear();
-            }
-        }
-
         private FileSystemWatcher CreateWatcher(string directory)
         {
-            var watcher = new FileSystemWatcher(directory)
-            {
-                IncludeSubdirectories = true,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
-                EnableRaisingEvents = false
-            };
-            watcher.Changed += OnFileChanged;
-            watcher.Created += OnFileChanged;
-            watcher.Deleted += OnFileChanged;
-            watcher.Renamed += OnFileRenamed;
-            watcher.Error += OnWatcherError;
+            var watcher = watcherFactory(directory);
             try
             {
+                watcher.IncludeSubdirectories = true;
+                watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size;
+                watcher.Changed += OnFileChanged;
+                watcher.Created += OnFileChanged;
+                watcher.Deleted += OnFileChanged;
+                watcher.Renamed += OnFileRenamed;
+                watcher.Error += OnWatcherError;
                 watcher.EnableRaisingEvents = true;
             }
             catch
@@ -342,7 +349,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             return watcher;
         }
 
-        public async Task<WorkspaceRead> ReadAsync(CancellationToken cancellationToken)
+        public async Task<WorkspaceRead> ReadAsync(WorkspaceRequest? request, CancellationToken cancellationToken)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
 
@@ -376,21 +383,19 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                     var state = Volatile.Read(ref invalidation);
                     if (!state.IsInvalidated)
                     {
+                        request?.Pin(this, workspace!);
                         return new WorkspaceRead(snapshot, false, lastLoadDuration, reloadCount, state);
                     }
                 }
 
-                // Clear before loading so changes arriving during evaluation remain pending.
-                lock (invalidationGate)
-                {
-                    Volatile.Write(ref invalidation, invalidation with { IsInvalidated = invalidation.MonitoringFailed });
-                }
+                ResetInvalidationAndRemoveFailedWatchers();
                 var loadStartedAt = DateTime.UtcNow;
                 var stopwatch = Stopwatch.StartNew();
-                UpdateWatchers([], removeUnused: false);
+                Volatile.Write(ref collectingCompileInputs, true);
+                UpdateWatchers([], watchInputs.CompileGlobs, removeUnused: false);
                 var declaredProjects = await ReadDeclaredProjectPathsAsync(cancellationToken).ConfigureAwait(false);
                 var declaredProjectStamps = declaredProjects.ToDictionary(path => path, InputFileStamp.Read, StringComparer.OrdinalIgnoreCase);
-                UpdateWatchers(declaredProjects, removeUnused: false);
+                UpdateWatchers(declaredProjects, watchInputs.CompileGlobs, removeUnused: false);
 
                 var loadDiagnostics = new List<string>();
                 var loadFailed = false;
@@ -420,9 +425,9 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 var solution = Path.GetExtension(inputPath).Equals(".csproj", StringComparison.OrdinalIgnoreCase)
                     ? (await loadedWorkspace.Workspace.OpenProjectAsync(inputPath, progress, cancellationToken).ConfigureAwait(false)).Solution
                     : await loadedWorkspace.Workspace.OpenSolutionAsync(inputPath, progress, cancellationToken).ConfigureAwait(false);
-                var imports = EvaluatedProjectImports.Read(loadedWorkspace.Workspace.Properties, progress.ResolvedProjects, logger, cancellationToken);
+                var inputs = EvaluatedProjectImports.Read(loadedWorkspace.Workspace.Properties, progress.ResolvedProjects, logger, cancellationToken);
                 solution = loadedWorkspace.AnalyzerLoader.AttachTo(solution);
-                UpdateInputMonitoring(solution, declaredProjectStamps, imports, loadStartedAt, cancellationToken);
+                UpdateInputMonitoring(solution, declaredProjectStamps, inputs, loadStartedAt, cancellationToken);
                 stopwatch.Stop();
 
                 string[] diagnostics;
@@ -432,12 +437,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                     incompleteLoadTimestamp = loadFailed ? Stopwatch.GetTimestamp() : 0;
                 }
 
-                if (workspace is not null)
-                {
-                    // This load still holds a user pin. Retire the previous workspace after all readers finish.
-                    retiredWorkspaces.Add(workspace);
-                }
-
+                var previousWorkspace = workspace;
                 workspace = loadedWorkspace;
                 loadedWorkspace = null;
                 snapshot = new WorkspaceSnapshot(
@@ -448,9 +448,11 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                     loadOptions.TargetFramework);
                 lastLoadDuration = stopwatch.Elapsed;
                 reloadCount++;
+                previousWorkspace?.Release();
                 logger.LogInformation("Loaded workspace {WorkspacePath} in {ElapsedMilliseconds} ms with {DiagnosticCount} diagnostics",
                     inputPath, stopwatch.Elapsed.TotalMilliseconds, diagnostics.Length);
 
+                request?.Pin(this, workspace);
                 return new WorkspaceRead(snapshot, true, lastLoadDuration, reloadCount, Volatile.Read(ref invalidation));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -467,8 +469,9 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
             finally
             {
+                Volatile.Write(ref collectingCompileInputs, false);
                 loadGate.Release();
-                loadedWorkspace?.Dispose();
+                loadedWorkspace?.Release();
             }
         }
 
@@ -485,7 +488,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 watcher.Dispose();
             }
 
-            workspace?.Dispose();
+            workspace?.Release();
             loadGate.Dispose();
         }
 
@@ -565,19 +568,42 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             return projectPaths;
         }
 
-        private HashSet<string> UpdateWatchers(IEnumerable<string> projectPaths, bool removeUnused)
+        private IReadOnlySet<string> UpdateWatchers(
+            IEnumerable<string> projectPaths, EvaluatedCompileGlob[] compileGlobs, bool removeUnused)
         {
             var projectDirectories = projectPaths.Select(path => Path.GetDirectoryName(path)!)
                 .Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists).OrderBy(directory => directory.Length);
-            var watchedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rootPath };
+            var projectWatchRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { rootPath };
             foreach (var directory in projectDirectories)
             {
-                if (!watchedDirectories.Any(root => IsWithinDirectory(directory, root)))
+                if (!projectWatchRoots.Any(root => IsWithinDirectory(directory, root)))
                 {
-                    watchedDirectories.Add(directory);
+                    projectWatchRoots.Add(directory);
                 }
             }
 
+            if (!removeUnused)
+            {
+                projectWatchRoots.UnionWith(watchInputs.ProjectDirectories);
+            }
+
+            var watchedDirectories = new HashSet<string>(projectWatchRoots, StringComparer.OrdinalIgnoreCase);
+            foreach (var directory in compileGlobs.Select(glob => glob.Directory)
+                         .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(directory => directory.Length))
+            {
+                var existing = directory;
+                while (existing is not null && !Directory.Exists(existing))
+                {
+                    existing = Path.GetDirectoryName(existing);
+                }
+
+                if (existing is not null && !watchedDirectories.Any(root => IsWithinDirectory(existing, root)))
+                {
+                    watchedDirectories.Add(existing);
+                }
+            }
+
+            Volatile.Write(ref watchInputs, new WatchInputs(projectWatchRoots, compileGlobs));
             foreach (var directory in watchedDirectories.Where(directory => !watchers.ContainsKey(directory)))
             {
                 try
@@ -593,7 +619,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 }
                 catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
                 {
-                    Invalidate("WatcherStartFailed", directory, monitoringFailed: true);
+                    Invalidate("WatcherStartFailed", directory);
                     logger.LogWarning(exception, "Could not monitor project directory {Directory} for {WorkspacePath}; cache will reload", directory, inputPath);
                 }
             }
@@ -607,20 +633,20 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 }
             }
 
-            return watchedDirectories;
+            return projectWatchRoots;
         }
 
         private void UpdateInputMonitoring(
             Solution solution,
             Dictionary<string, InputFileStamp> declaredProjectStamps,
-            IReadOnlySet<string> evaluatedImports,
+            EvaluatedProjectInputs evaluatedInputs,
             DateTime loadStartedAt,
             CancellationToken cancellationToken)
         {
             var projects = solution.Projects.ToArray();
             var projectPaths = projects.Select(project => project.FilePath).OfType<string>()
                 .Concat(declaredProjectStamps.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var watchedDirectories = UpdateWatchers(projectPaths, removeUnused: true);
+            var watchedDirectories = UpdateWatchers(projectPaths, evaluatedInputs.CompileGlobs, removeUnused: true);
             var inputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var buildFiles = new HashSet<string>(projectPaths, StringComparer.OrdinalIgnoreCase);
             var exactInputPaths = new HashSet<string>(projectPaths, StringComparer.OrdinalIgnoreCase);
@@ -642,7 +668,8 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
 
             AddImportedBuildFiles(buildFiles, inputPaths, exactInputPaths, cancellationToken);
-            inputPaths.UnionWith(evaluatedImports);
+            inputPaths.UnionWith(evaluatedInputs.Imports);
+            exactInputPaths.UnionWith(evaluatedInputs.BinaryPaths);
             AddFilteredSolutionPath(inputPaths);
             foreach (var project in projects)
             {
@@ -766,18 +793,38 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 : default;
         }
 
+        private void ResetInvalidationAndRemoveFailedWatchers()
+        {
+            FileSystemWatcher[] failed;
+            lock (invalidationGate)
+            {
+                // Changes reported after the start of this evaluation must remain pending.
+                Volatile.Write(ref invalidation, invalidation with { IsInvalidated = false });
+                failed = failedWatchers.ToArray();
+                failedWatchers.Clear();
+            }
+
+            foreach (var watcher in failed)
+            {
+                if (watchers.TryGetValue(watcher.Path, out var current) && ReferenceEquals(current, watcher))
+                {
+                    watchers.Remove(watcher.Path);
+                    watcher.Dispose();
+                }
+            }
+        }
+
         private void OnWatcherError(object sender, ErrorEventArgs args)
         {
-            // After overflow the watcher continues; other errors may stop event delivery.
-            // Never reuse a snapshot indefinitely after monitoring has failed.
-            Invalidate("WatcherError", null, monitoringFailed: true);
+            var watcher = (FileSystemWatcher)sender;
+            Invalidate("WatcherError", watcher.Path, watcher);
             logger.LogError(args.GetException(), "Workspace watcher failed for {WorkspacePath}; cache will reload", inputPath);
         }
 
         private void OnFileRenamed(object sender, RenamedEventArgs args)
         {
             var directory = ((FileSystemWatcher)sender).Path;
-            if (IsRelevantPath(directory, args.OldFullPath, includeUnknown: true))
+            if (IsRelevantChange(directory, args.OldFullPath, WatcherChangeTypes.Renamed))
             {
                 Invalidate(WatcherChangeTypes.Renamed.ToString(), args.OldFullPath);
             }
@@ -809,18 +856,67 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         private void OnFileChanged(object sender, FileSystemEventArgs args)
         {
             var directory = ((FileSystemWatcher)sender).Path;
-            if (IsRelevantPath(directory, args.FullPath, includeUnknown: args.ChangeType is WatcherChangeTypes.Deleted or WatcherChangeTypes.Renamed))
+            if (IsRelevantChange(directory, args.FullPath, args.ChangeType))
             {
                 Invalidate(args.ChangeType.ToString(), args.FullPath);
             }
         }
 
-        private void Invalidate(string reason, string? path, bool monitoringFailed = false)
+        private bool IsRelevantChange(string directory, string path, WatcherChangeTypes changeType)
+        {
+            // Directory timestamp changes also occur when a build creates its ignored output folders.
+            // Recursive watchers report individual file changes and structural directory changes.
+            if (changeType == WatcherChangeTypes.Changed && Directory.Exists(path))
+            {
+                return false;
+            }
+
+            var inputs = Volatile.Read(ref watchInputs);
+            if (inputs.ProjectDirectories.Contains(directory) &&
+                IsRelevantPath(directory, path, includeUnknown: changeType is WatcherChangeTypes.Deleted or WatcherChangeTypes.Renamed))
+            {
+                return true;
+            }
+
+            // Until MSBuild supplies the new patterns, a matching file may arrive under any active watcher.
+            if (changeType != WatcherChangeTypes.Changed && Volatile.Read(ref collectingCompileInputs) &&
+                !IsIgnoredBuildPath(Path.GetRelativePath(directory, path)))
+            {
+                return true;
+            }
+
+            // Only project watchers use the general extension list. An extra watcher can cover the
+            // nearest existing ancestor of a missing glob root and must ignore unrelated siblings.
+            foreach (var glob in inputs.CompileGlobs)
+            {
+                var insideGlob = IsWithinDirectory(path, glob.Directory);
+                if (insideGlob && glob.Pattern.IsMatch(path))
+                {
+                    return true;
+                }
+
+                if (changeType != WatcherChangeTypes.Changed &&
+                    (IsWithinDirectory(glob.Directory, path) ||
+                     insideGlob && !IsIgnoredBuildPath(Path.GetRelativePath(glob.Directory, path)) &&
+                     (changeType != WatcherChangeTypes.Created || Directory.Exists(path))))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void Invalidate(string reason, string? path, FileSystemWatcher? failedWatcher = null)
         {
             lock (invalidationGate)
             {
-                Volatile.Write(ref invalidation, new InvalidationState(
-                    true, monitoringFailed || invalidation.MonitoringFailed, reason, path, DateTimeOffset.UtcNow));
+                if (failedWatcher is not null)
+                {
+                    failedWatchers.Add(failedWatcher);
+                }
+
+                Volatile.Write(ref invalidation, new InvalidationState(true, reason, path, DateTimeOffset.UtcNow));
             }
         }
 
@@ -840,12 +936,21 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                                 segment.Equals(".vs", StringComparison.OrdinalIgnoreCase));
         }
 
-        private sealed class WorkspaceEvaluation(MSBuildWorkspace workspace) : IDisposable
-        {
-            public MSBuildWorkspace Workspace { get; } = workspace;
-            public ReloadableAnalyzerAssemblyLoader AnalyzerLoader { get; } = new();
+        private sealed record WatchInputs(IReadOnlySet<string> ProjectDirectories, EvaluatedCompileGlob[] CompileGlobs);
+    }
 
-            public void Dispose()
+    private sealed class WorkspaceEvaluation(MSBuildWorkspace workspace)
+    {
+        private int references = 1;
+
+        public MSBuildWorkspace Workspace { get; } = workspace;
+        public ReloadableAnalyzerAssemblyLoader AnalyzerLoader { get; } = new();
+
+        public void Retain() => Interlocked.Increment(ref references);
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref references) == 0)
             {
                 Workspace.Dispose();
                 AnalyzerLoader.Dispose();
@@ -875,7 +980,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         long ReloadCount,
         InvalidationState Invalidation);
 
-    private sealed record InvalidationState(bool IsInvalidated, bool MonitoringFailed, string? Reason, string? Path, DateTimeOffset? At);
+    private sealed record InvalidationState(bool IsInvalidated, string? Reason, string? Path, DateTimeOffset? At);
 }
 
 internal readonly record struct InputFileStamp(DateTime LastWriteUtc, DateTime CreationUtc, long Length)

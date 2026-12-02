@@ -400,7 +400,7 @@ internal sealed partial class RoslynAnalysisService
             ? []
             : diagnosticIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var diagnostics = new List<(Project Project, Diagnostic Diagnostic)>();
+        var diagnostics = new List<(Project Project, Diagnostic Diagnostic, bool IsGenerator)>();
         var analyzerIdentities = new Dictionary<(ProjectId ProjectId, string DiagnosticId), IReadOnlyList<AnalyzerIdentityDescriptor>>();
 
         foreach (var project in SelectProjects(snapshot.Solution, projectName))
@@ -448,14 +448,14 @@ internal sealed partial class RoslynAnalysisService
                 compilation, project, analyzers, includeSuppressed, cancellationToken).ConfigureAwait(false);
 
             diagnostics.AddRange(projectDiagnostics
-                .Where(diagnostic => diagnostic.Severity >= severity)
-                .Where(diagnostic => includeSuppressed || !diagnostic.IsSuppressed)
-                .Where(diagnostic => requestedIds.Count == 0 || requestedIds.Contains(diagnostic.Id))
-                .Where(diagnostic => normalizedDocumentPath is null ||
-                                     diagnostic.Location.IsInSource &&
-                                     Path.GetFullPath(diagnostic.Location.GetLineSpan().Path)
+                .Where(item => item.Diagnostic.Severity >= severity)
+                .Where(item => includeSuppressed || !item.Diagnostic.IsSuppressed)
+                .Where(item => requestedIds.Count == 0 || requestedIds.Contains(item.Diagnostic.Id))
+                .Where(item => normalizedDocumentPath is null ||
+                                     item.Diagnostic.Location.IsInSource &&
+                                     Path.GetFullPath(item.Diagnostic.Location.GetLineSpan().Path)
                                          .Equals(normalizedDocumentPath, StringComparison.OrdinalIgnoreCase))
-                .Select(diagnostic => (project, diagnostic)));
+                .Select(item => (project, item.Diagnostic, item.IsGenerator)));
         }
 
         var ordered = diagnostics
@@ -466,8 +466,9 @@ internal sealed partial class RoslynAnalysisService
             .ToArray();
         var results = new List<object>();
 
-        foreach (var (project, diagnostic) in ordered.Take(limit))
+        foreach (var (project, diagnostic, isGenerator) in ordered.Take(limit))
         {
+            var identities = isGenerator ? [] : analyzerIdentities.GetValueOrDefault((project.Id, diagnostic.Id), []);
             results.Add(new
             {
                 projectId = project.Id.Id,
@@ -480,8 +481,8 @@ internal sealed partial class RoslynAnalysisService
                 category = diagnostic.Descriptor.Category,
                 title = diagnostic.Descriptor.Title.ToString(),
                 customTags = diagnostic.Descriptor.CustomTags,
-                origin = analyzerIdentities.ContainsKey((project.Id, diagnostic.Id)) ? "analyzer" : "compiler-or-generator",
-                analyzers = analyzerIdentities.GetValueOrDefault((project.Id, diagnostic.Id), []),
+                origin = isGenerator ? "generator" : identities.Count > 0 ? "analyzer" : "compiler-or-generator",
+                analyzers = identities,
                 location = await CreatePositionAsync(project, diagnostic.Location, cancellationToken).ConfigureAwait(false),
                 helpLink = diagnostic.Descriptor.HelpLinkUri
             });
@@ -500,7 +501,7 @@ internal sealed partial class RoslynAnalysisService
         }, results.Count, ordered.Length > results.Count, snapshot);
     }
 
-    private static async Task<ImmutableArray<Diagnostic>> GetProjectDiagnosticsAsync(
+    private static async Task<IEnumerable<(Diagnostic Diagnostic, bool IsGenerator)>> GetProjectDiagnosticsAsync(
         Compilation compilation,
         Project project,
         ImmutableArray<DiagnosticAnalyzer> analyzers,
@@ -512,19 +513,28 @@ internal sealed partial class RoslynAnalysisService
             compilation = compilation.WithOptions(compilation.Options.WithReportSuppressedDiagnostics(true));
         }
 
+        ImmutableArray<Diagnostic> diagnostics;
         if (analyzers.IsEmpty)
         {
-            return compilation.GetDiagnostics(cancellationToken);
+            diagnostics = compilation.GetDiagnostics(cancellationToken);
+        }
+        else
+        {
+            var options = new CompilationWithAnalyzersOptions(
+                project.AnalyzerOptions,
+                onAnalyzerException: null,
+                concurrentAnalysis: true,
+                logAnalyzerExecutionTime: false,
+                reportSuppressedDiagnostics: includeSuppressed);
+            diagnostics = await compilation.WithAnalyzers(analyzers, options)
+                .GetAllDiagnosticsAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var options = new CompilationWithAnalyzersOptions(
-            project.AnalyzerOptions,
-            onAnalyzerException: null,
-            concurrentAnalysis: true,
-            logAnalyzerExecutionTime: false,
-            reportSuppressedDiagnostics: includeSuppressed);
-        return await compilation.WithAnalyzers(analyzers, options)
-            .GetAllDiagnosticsAsync(cancellationToken).ConfigureAwait(false);
+        var generatorDiagnostics = ReadGeneratorDiagnostics is { } read
+            ? await read(project, cancellationToken).ConfigureAwait(false)
+            : [];
+        return diagnostics.Select(diagnostic => (Diagnostic: diagnostic, IsGenerator: false))
+            .Concat(generatorDiagnostics.Select(diagnostic => (Diagnostic: diagnostic, IsGenerator: true)));
     }
 
     /// <summary>

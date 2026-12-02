@@ -136,6 +136,7 @@ foreach ($operation in @("@('mcp', 'get', 'csharp_roslyn')", "'mcp', 'add'"))
 $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("CSharpMCP-InstallerTest-" + [guid]::NewGuid().ToString('N'))
 $temporaryRoot = [System.IO.Path]::GetFullPath($temporaryRoot)
 $temporaryBase = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+$previousCodexHome = $env:CODEX_HOME
 New-Item -ItemType Directory -Path $temporaryRoot | Out-Null
 try
 {
@@ -239,6 +240,8 @@ try
 
     $fakeLog = Join-Path $temporaryRoot 'client-arguments.log'
     $fakeServerPath = Join-Path $temporaryRoot 'server with spaces.exe'
+    $env:CODEX_HOME = Join-Path $temporaryRoot 'codex-home'
+    $null = [System.IO.Directory]::CreateDirectory($env:CODEX_HOME)
     Set-Content -LiteralPath $fakeServerPath -Value 'Isolated registration fixture; never executed.'
     $fakeCodex = @'
 @echo off
@@ -269,6 +272,12 @@ if /I "%2"=="remove" (
 if "%FAKE_MCP_EXISTING%"=="commit-with-error" if not exist "%FAKE_MCP_LOG%.state.json" exit /b 5
 echo added>"%FAKE_MCP_LOG%.codex-added"
 if "%4"=="--env" echo all>"%FAKE_MCP_LOG%.codex-all"
+>"%FAKE_MCP_LOG%.codex-config" echo [mcp_servers.csharp_roslyn]
+>>"%FAKE_MCP_LOG%.codex-config" echo command = '%FAKE_MCP_SERVER%'
+if "%4"=="--env" (
+  >>"%FAKE_MCP_LOG%.codex-config" echo [mcp_servers.csharp_roslyn.env]
+  >>"%FAKE_MCP_LOG%.codex-config" echo CSHARPMCP_TOOL_GROUPS = "all"
+)
 if "%FAKE_MCP_EXISTING%"=="commit-with-error" exit /b 6
 exit /b 0
 :transient_removal
@@ -292,6 +301,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%FAKE_MCP_LOG%.wait.ps1
 exit /b 0
 :recovered
 if not "%4"=="--json" exit /b 3
+if exist "%FAKE_MCP_LOG%.codex-config" copy /y "%FAKE_MCP_LOG%.codex-config" "%CODEX_HOME%\config.toml" >nul
+if "%FAKE_MCP_EXISTING%"=="unreadable" echo Client warning sent to stdout
 set "command=%FAKE_MCP_SERVER:\=\\%"
 set "args=[]"
 set "env=null"
@@ -557,6 +568,16 @@ exit /b 0
             throw 'Uninstall must preserve modified or unverifiable registrations.'
         }
 
+        $unrelatedConfiguration = @'
+developer_instructions = """
+[mcp_servers.csharp_roslyn]
+required = true
+"""
+[mcp_servers.other]
+command = 'tool.exe'
+'@
+        $originalConfiguration = (Get-Content -LiteralPath "$fakeLog.codex-config" -Raw).Replace("command = '$fakeServerPath'", "command = '''$fakeServerPath'''")
+        @($unrelatedConfiguration) + $originalConfiguration | Set-Content -LiteralPath "$fakeLog.codex-config"
         $env:FAKE_MCP_EXISTING = '1'
         & $unregisterClients -StatePath $initialStatePath
         $removed = @(Get-Content -LiteralPath $fakeLog | Where-Object { $_ -like '* mcp remove csharp_roslyn*' })
@@ -564,6 +585,51 @@ exit /b 0
             'CLAUDE mcp remove csharp_roslyn --scope user' -notin $removed)
         {
             throw 'Uninstall must remove both verified registrations in user scope.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'required-setting.log'
+        $env:FAKE_MCP_EXISTING = '0'
+        $requiredStatePath = "$env:FAKE_MCP_LOG.state.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $requiredStatePath
+        $requiredState = Get-Content -LiteralPath $requiredStatePath -Raw | ConvertFrom-Json
+        if (-not $requiredState.Registrations[0].InstalledByInstaller)
+        {
+            throw 'The settings fixture must start with a verified installer-owned registration.'
+        }
+        Add-Content -LiteralPath "$env:FAKE_MCP_LOG.codex-config" -Value 'required = true'
+        & $unregisterClients -StatePath $requiredStatePath
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $requiredStatePath
+        $requiredState = Get-Content -LiteralPath $requiredStatePath -Raw | ConvertFrom-Json
+        if ($requiredState.Registrations[0].InstalledByInstaller -or
+            -not (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'Uninstall and repair must preserve a Codex setting omitted by mcp get --json.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'unreadable-settings.log'
+        $unreadableStatePath = "$env:FAKE_MCP_LOG.state.json"
+        $unreadableRecoveryPath = "$env:FAKE_MCP_LOG.recovery.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $unreadableStatePath
+        $env:FAKE_MCP_EXISTING = 'unreadable'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $unreadableStatePath
+        $unreadableState = Get-Content -LiteralPath $unreadableStatePath -Raw | ConvertFrom-Json
+        if ($unreadableState.Registrations[0].Status -ne 'verification-deferred' -or
+            -not $unreadableState.Registrations[0].InstalledByInstaller)
+        {
+            throw 'Repair must retain installer ownership if a successful lookup returns unreadable output.'
+        }
+        & $unregisterClients -StatePath $unreadableStatePath -RecoveryPath $unreadableRecoveryPath -RemoveInstallerState
+        if ($LASTEXITCODE -ne 1 -or -not (Test-Path -LiteralPath $unreadableRecoveryPath -PathType Leaf) -or
+            -not (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'Uninstall must retain a retryable cleanup record when lookup output is unreadable.'
+        }
+        $env:FAKE_MCP_EXISTING = '0'
+        & $unregisterClients -StatePath $unreadableRecoveryPath -RecoveryPath $unreadableRecoveryPath
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $unreadableRecoveryPath) -or
+            (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added"))
+        {
+            throw 'Cleanup must finish once lookup returns readable configuration again.'
         }
 
         $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'post-add-once.log'
@@ -585,6 +651,15 @@ exit /b 0
             -not $pendingState.Registrations[0].AwaitingVerification -or $pendingState.Registrations[0].InstalledByInstaller)
         {
             throw 'An inconclusive read-back must record a pending successful add without claiming ownership.'
+        }
+
+        $env:FAKE_MCP_EXISTING = 'unreadable'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $pendingStatePath
+        $deferredState = Get-Content -LiteralPath $pendingStatePath -Raw | ConvertFrom-Json
+        if ($deferredState.Registrations[0].Status -ne 'verification-deferred' -or
+            -not $deferredState.Registrations[0].AwaitingVerification -or $deferredState.Registrations[0].InstalledByInstaller)
+        {
+            throw 'Unreadable output during repair must retain pending verification without claiming ownership.'
         }
 
         $env:FAKE_MCP_EXISTING = '0'
@@ -741,6 +816,7 @@ Start-Sleep -Seconds 30
 }
 finally
 {
+    $env:CODEX_HOME = $previousCodexHome
     if (-not $temporaryRoot.StartsWith($temporaryBase, [System.StringComparison]::OrdinalIgnoreCase))
     {
         throw "Refusing to remove non-temporary installer test path '$temporaryRoot'."

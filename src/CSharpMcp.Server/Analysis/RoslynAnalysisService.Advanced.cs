@@ -166,7 +166,7 @@ internal sealed partial class RoslynAnalysisService
                 : null,
             officialApiCompat,
             compatibilityEngine = officialApiCompat is null ? "structured-surface" : "Microsoft.DotNet.ApiCompat.Tool",
-            baselineFormat = "JSON baselines use the structured surface comparison. DLL baselines additionally run Microsoft's official ApiCompat rules against an emitted current assembly."
+            baselineFormat = "JSON baselines use the structured surface comparison. Regenerate older JSON baselines that omitted implicit class constructors. DLL baselines additionally run Microsoft's official ApiCompat rules against an emitted current assembly."
         };
         return Wrap(data, pageReturned, pageOffset + pageReturned < pageTotal, snapshot);
     }
@@ -200,19 +200,29 @@ internal sealed partial class RoslynAnalysisService
             throw new ArgumentException("The end position must not precede the start position.");
         }
 
-        var statements = root.DescendantNodes()
-            .OfType<StatementSyntax>()
-            .Where(statement => statement.FullSpan.End >= start && statement.FullSpan.Start <= end)
-            .Where(statement => statement.Parent is BlockSyntax or SwitchSectionSyntax)
-            .OrderBy(statement => statement.SpanStart)
-            .ToArray();
-        if (statements.Length == 0)
+        // The end coordinate is exclusive for ranges and selects the current token for a caret.
+        var lastPosition = end > start ? end - 1 : end;
+        var firstToken = root.FindToken(start);
+        if (firstToken.Span.End <= start)
         {
-            throw new ArgumentException("The requested range does not contain a directly analyzable statement region.");
+            firstToken = firstToken.GetNextToken();
         }
 
-        var first = statements[0];
-        var last = statements[^1];
+        var lastToken = root.FindToken(lastPosition);
+        if (lastToken.SpanStart > lastPosition || lastToken.IsKind(SyntaxKind.EndOfFileToken))
+        {
+            lastToken = lastToken.GetPreviousToken();
+        }
+
+        var first = FindRegionStatement(firstToken);
+        var last = FindRegionStatement(lastToken);
+        if (first is null || last is null || firstToken.SpanStart > lastToken.SpanStart || first.Parent != last.Parent)
+        {
+            throw new ArgumentException("The requested range must select contiguous statements in one block or switch section.");
+        }
+
+        var statements = first.Parent is BlockSyntax block ? block.Statements : ((SwitchSectionSyntax)first.Parent!).Statements;
+        var statementCount = statements.IndexOf(last) - statements.IndexOf(first) + 1;
         var dataFlow = normalizedKind is "data" or "both" ? model.AnalyzeDataFlow(first, last) : null;
         var controlFlow = normalizedKind is "control" or "both" ? model.AnalyzeControlFlow(first, last) : null;
         var data = new
@@ -224,7 +234,7 @@ internal sealed partial class RoslynAnalysisService
                 start = await CreatePositionAsync(document, first.GetLocation(), cancellationToken).ConfigureAwait(false),
                 endLine,
                 endColumn,
-                statementCount = statements.Length
+                statementCount
             },
             dataFlow = dataFlow is null
                 ? null
@@ -263,6 +273,10 @@ internal sealed partial class RoslynAnalysisService
                        (controlFlow?.ExitPoints.Length ?? 0);
         return Wrap(data, returned, false, snapshot);
     }
+
+    private static StatementSyntax? FindRegionStatement(SyntaxToken token) =>
+        token.Parent?.AncestorsAndSelf().OfType<StatementSyntax>()
+            .FirstOrDefault(statement => statement.Parent is BlockSyntax or SwitchSectionSyntax);
 
     /// <summary>
     /// Checks supplied namespace-layering rules against exact source symbol references.
@@ -547,12 +561,15 @@ internal sealed partial class RoslynAnalysisService
 
         results.Add(CreateApiItem(type, project));
         foreach (var member in type.GetMembers().Where(member =>
-                     member is not INamedTypeSymbol &&
-                     !member.IsImplicitlyDeclared &&
-                     IsPublicApiAccessibility(member.DeclaredAccessibility) &&
-                     (!sourceOnly || member.Locations.Any(location => location.IsInSource))))
+                     member is not INamedTypeSymbol && IsPublicApiAccessibility(member.DeclaredAccessibility)))
         {
-            results.Add(CreateApiItem(member, project));
+            var implicitDefaultConstructor = sourceOnly && type.TypeKind == TypeKind.Class &&
+                member is IMethodSymbol { IsImplicitlyDeclared: true, MethodKind: MethodKind.Constructor, Parameters.Length: 0 };
+            if (implicitDefaultConstructor ||
+                !member.IsImplicitlyDeclared && (!sourceOnly || member.Locations.Any(location => location.IsInSource)))
+            {
+                results.Add(CreateApiItem(member, project));
+            }
         }
 
         foreach (var nested in type.GetTypeMembers())

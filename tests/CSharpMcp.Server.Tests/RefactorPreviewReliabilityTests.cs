@@ -132,6 +132,121 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task SignaturePreviewChecksCallsOriginallyBoundToAnInheritedOverload()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public class Base
+            {
+                public int Pick(int value) => 1;
+            }
+            public class Derived : Base
+            {
+                public int Pick(string value) => 2;
+            }
+            public static class Program
+            {
+                public static int Run() => new Derived().Pick(42);
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Derived.Pick(System.String)", signature: "(long value)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal("M:PreviewFixture.Base.Pick(System.Int32)", binding.GetProperty("originalTarget").GetString());
+        Assert.Equal("M:PreviewFixture.Derived.Pick(System.Int64)", binding.GetProperty("actualTarget").GetString());
+        Assert.Equal("rebound", binding.GetProperty("status").GetString());
+        Assert.Single(result.GetProperty("changes").EnumerateArray());
+        Assert.Equal(2, await RunPreviewAsync(result));
+    }
+
+    [Fact]
+    public async Task SignaturePreviewFlagsChangesToInferredMethodTypeArguments()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public static class Program
+            {
+                public static int Run() => Pick(1, 2L);
+                private static int Pick<T>(T value, T other) => typeof(T) == typeof(long) ? 64 : 32;
+            }
+            """);
+        const string method = "M:PreviewFixture.Program.Pick``1(``0,``0)";
+
+        var changed = await PreviewAsync(method, signature: "(T value, long other)");
+
+        var conflicts = changed.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal("type-arguments-changed", binding.GetProperty("status").GetString());
+        Assert.Equal("long", Assert.Single(binding.GetProperty("originalTypeArguments").EnumerateArray()).GetString());
+        Assert.Equal("int", Assert.Single(binding.GetProperty("actualTypeArguments").EnumerateArray()).GetString());
+        Assert.Equal(32, await RunPreviewAsync(changed));
+
+        var reordered = await PreviewAsync(method, signature: "(T other, T value)");
+        Assert.False(reordered.GetProperty("conflicts").GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Equal(64, await RunPreviewAsync(reordered));
+    }
+
+    [Theory]
+    [InlineData("class")]
+    [InlineData("struct")]
+    public async Task SignaturePreviewChecksPrimaryConstructorDeclarationAndCall(string typeKind)
+    {
+        WriteSource("Program.cs", $$"""
+            namespace PreviewFixture;
+            public {{typeKind}} Subject(int value)
+            {
+                public long Value => value;
+            }
+            public static class Program
+            {
+                public static int Run() => (int)new Subject(42).Value;
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Subject.#ctor(System.Int32)", signature: "(long value)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.False(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Contains(result.GetProperty("changes").EnumerateArray(), edit => edit.GetProperty("line").GetInt32() == 2);
+        Assert.Contains(result.GetProperty("changes").EnumerateArray(), edit => edit.GetProperty("line").GetInt32() == 8);
+        Assert.Equal(42, await RunPreviewAsync(result));
+    }
+
+    [Fact]
+    public async Task SignaturePreviewFlagsPositionalRecordConstructorForManualReview()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public sealed record Subject(int Value);
+            public static class Program
+            {
+                public static int Run() => new Subject(42).Value;
+            }
+            """);
+        const string constructor = "M:PreviewFixture.Subject.#ctor(System.Int32)";
+
+        var result = await PreviewAsync(constructor, signature: "(long Value)");
+
+        Assert.Empty(result.GetProperty("changes").EnumerateArray());
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Equal(1, conflicts.GetProperty("manualReviewCount").GetInt32());
+        var unsupported = Assert.Single(conflicts.GetProperty("unsupportedDeclarations").EnumerateArray());
+        Assert.Contains("positional record", unsupported.GetProperty("reason").GetString(), StringComparison.Ordinal);
+        Assert.Equal(2, unsupported.GetProperty("location").GetProperty("Line").GetInt32());
+
+        var unchanged = await PreviewAsync(constructor, signature: "(int Value)");
+        Assert.False(unchanged.GetProperty("conflicts").GetProperty("hasPotentialConflict").GetBoolean());
+    }
+
+    [Fact]
     public async Task SignaturePreviewReviewsAnIntentionallyDroppedNestedCallOnce()
     {
         WriteSource("Program.cs", """
@@ -285,6 +400,80 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         Assert.Equal(Path.Combine(root, "Replacement.cs"), move.GetProperty("NewFile").GetString());
         Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Subject.cs")));
         Assert.False(File.Exists(Path.Combine(root, "Replacement.cs")));
+    }
+
+    [Fact]
+    public async Task RenamePreviewPagesLinkedEditsAsOneApplicablePhysicalPatch()
+    {
+        var linkedFile = Path.Combine(root, "Subject.cs");
+        WriteSource("Subject.cs", "namespace PreviewFixture; public class Subject { }");
+        foreach (var project in new[] { "One", "Two" })
+        {
+            Directory.CreateDirectory(Path.Combine(root, project));
+            WriteSource(Path.Combine(project, $"{project}.csproj"), """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                  <ItemGroup><Compile Include="../Subject.cs" Link="Subject.cs" /></ItemGroup>
+                </Project>
+                """);
+            WriteSource(Path.Combine(project, "Usage.cs"), $$"""
+                namespace PreviewFixture;
+                public class {{project}} { public Subject Create() => new Subject(); }
+                """);
+        }
+
+        var workspacePath = Path.Combine(root, "PreviewFixture.slnx");
+        File.WriteAllText(workspacePath, """
+            <Solution>
+              <Project Path="One/One.csproj" />
+              <Project Path="Two/Two.csproj" />
+            </Solution>
+            """);
+
+        var edits = new List<JsonElement>();
+        string? cursor = null;
+        do
+        {
+            var result = await PreviewAsync("T:PreviewFixture.Subject", newName: "Replacement", cursor: cursor, maxResults: 1,
+                workspacePath: workspacePath, projectName: "One");
+            Assert.False(result.GetProperty("conflicts").GetProperty("hasPotentialConflict").GetBoolean());
+            Assert.Equal(3, result.GetProperty("changedDocuments").GetInt32());
+            Assert.Equal(edits.Count, result.GetProperty("pageOffset").GetInt32());
+            var total = result.GetProperty("totalChanges").GetInt32();
+            Assert.InRange(total, 3, 5);
+            edits.Add(Assert.Single(result.GetProperty("changes").EnumerateArray()));
+            cursor = result.GetProperty("nextCursor").GetString();
+            Assert.True(edits.Count <= total);
+            Assert.Equal(edits.Count < total, cursor is not null);
+        }
+        while (cursor is not null);
+
+        Assert.Single(edits, edit => edit.GetProperty("file").GetString() == linkedFile);
+        var snapshot = await cache.GetSnapshotAsync(workspacePath, CancellationToken.None);
+        var solution = snapshot.Solution;
+        foreach (var editsForFile in edits.GroupBy(edit => edit.GetProperty("file").GetString()))
+        {
+            foreach (var document in snapshot.Solution.Projects.SelectMany(project => project.Documents)
+                .Where(document => document.FilePath == editsForFile.Key))
+            {
+                var original = await document.GetTextAsync();
+                var changes = editsForFile.Select(edit =>
+                {
+                    var span = new TextSpan(edit.GetProperty("start").GetInt32(), edit.GetProperty("length").GetInt32());
+                    Assert.Equal(original.ToString(span), edit.GetProperty("oldText").GetString());
+                    return new TextChange(span, Assert.IsType<string>(edit.GetProperty("newText").GetString()));
+                });
+                var changed = original.WithChanges(changes);
+                Assert.Equal(original.ToString().Replace("Subject", "Replacement", StringComparison.Ordinal), changed.ToString());
+                solution = solution.WithDocumentText(document.Id, changed);
+            }
+        }
+
+        foreach (var project in solution.Projects)
+        {
+            var compilation = await project.GetCompilationAsync();
+            Assert.Empty(compilation!.GetDiagnostics().Where(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error));
+        }
     }
 
     [Fact]

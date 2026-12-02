@@ -55,26 +55,34 @@ function Remove-OwnedRegistration
         {
             $failure = "Lookup exited with code $($lookup.ExitCode): $($lookup.Output -join ' ')"
         }
-        elseif (-not (Test-InstalledServerRegistration -Output $lookup.StandardOutput -ExpectedConfiguration $ExpectedConfiguration -Client $Client))
-        {
-            Write-Host "${Client}: preserved the registration because its current settings could not be matched to the installer configuration."
-            return
-        }
-        elseif (-not $unregistrationCmdlet.ShouldProcess($Client, 'Remove installer-owned csharp_roslyn registration'))
-        {
-            return
-        }
         else
         {
-            $arguments = @('mcp', 'remove', 'csharp_roslyn')
-            if ($Client -eq 'Claude') { $arguments += @('--scope', 'user') }
-            $removal = Invoke-ClientCommand -Command $command -Arguments $arguments -UseUserScope
-            if ($removal.ExitCode -eq 0)
+            $ownership = Get-InstalledServerRegistrationStatus -Output $lookup.StandardOutput -ExpectedConfiguration $ExpectedConfiguration -Client $Client
+            if ($ownership -eq 'unreadable')
             {
-                Write-Host "${Client}: removed installer-owned csharp_roslyn registration."
+                $failure = 'Client configuration could not be read to verify installer ownership.'
+            }
+            elseif ($ownership -eq 'changed')
+            {
+                Write-Host "${Client}: preserved the registration because its current settings differ from the installer configuration."
                 return
             }
-            $failure = "Removal exited with code $($removal.ExitCode): $($removal.Output -join ' ')"
+            elseif (-not $unregistrationCmdlet.ShouldProcess($Client, 'Remove installer-owned csharp_roslyn registration'))
+            {
+                return
+            }
+            else
+            {
+                $arguments = @('mcp', 'remove', 'csharp_roslyn')
+                if ($Client -eq 'Claude') { $arguments += @('--scope', 'user') }
+                $removal = Invoke-ClientCommand -Command $command -Arguments $arguments -UseUserScope
+                if ($removal.ExitCode -eq 0)
+                {
+                    Write-Host "${Client}: removed installer-owned csharp_roslyn registration."
+                    return
+                }
+                $failure = "Removal exited with code $($removal.ExitCode): $($removal.Output -join ' ')"
+            }
         }
 
         if ($attempt -lt 3) { Start-Sleep -Milliseconds (200 * $attempt) }
