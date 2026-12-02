@@ -413,7 +413,24 @@ public sealed class McpProtocolIntegrationTests
             cancellationToken: timeout.Token);
         Assert.False(trustResult.IsError ?? false);
 
-        var progress = new RecordingProgress();
+        var progressToken = new ProgressToken("solution-overview-progress");
+        var progress = new ConcurrentQueue<ProgressNotificationValue>();
+        var progressReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The SDK dispatches progress separately from the tool response. Keep listening for both phases.
+        await using var progressSubscription = client.RegisterNotificationHandler(NotificationMethods.ProgressNotification, (notification, _) =>
+        {
+            var update = notification.Params?.Deserialize<ProgressNotificationParams>(McpJsonUtilities.DefaultOptions);
+            if (update is not null && update.ProgressToken.Equals(progressToken))
+            {
+                progress.Enqueue(update.Progress);
+                if (progress.Count >= 2)
+                {
+                    progressReceived.TrySetResult();
+                }
+            }
+
+            return ValueTask.CompletedTask;
+        });
         var overviewResult = await client.CallToolAsync(
             "solution_overview",
             new Dictionary<string, object?>
@@ -421,7 +438,7 @@ public sealed class McpProtocolIntegrationTests
                 ["workspacePath"] = solutionPath,
                 ["maxProjects"] = 10
             },
-            progress,
+            options: new RequestOptions { ProgressToken = progressToken },
             cancellationToken: timeout.Token);
 
         Assert.False(overviewResult.IsError ?? false);
@@ -433,8 +450,9 @@ public sealed class McpProtocolIntegrationTests
         Assert.True(metadata.TryGetProperty("truncated", out _));
         Assert.False(structuredContent.TryGetProperty("result", out _));
         Assert.Contains(overviewResult.Content, block => block is TextContentBlock);
+        await progressReceived.Task.WaitAsync(TimeSpan.FromSeconds(10), timeout.Token);
         Assert.Collection(
-            progress.Values,
+            progress.OrderBy(update => update.Progress),
             first => Assert.Equal(0, first.Progress),
             last => Assert.Equal(1, last.Progress));
     }
@@ -481,26 +499,5 @@ public sealed class McpProtocolIntegrationTests
         }
 
         throw new FileNotFoundException("Could not locate CSharpMCP.slnx from the server assembly path.");
-    }
-
-    /// <summary>
-    /// Records MCP progress synchronously so the integration assertion is deterministic.
-    /// </summary>
-    private sealed class RecordingProgress : IProgress<ProgressNotificationValue>
-    {
-        private readonly ConcurrentQueue<ProgressNotificationValue> values = new();
-
-        /// <summary>
-        /// Gets progress values in receive order.
-        /// </summary>
-        public IReadOnlyList<ProgressNotificationValue> Values => [.. values];
-
-        /// <summary>
-        /// Records one request-scoped progress notification.
-        /// </summary>
-        public void Report(ProgressNotificationValue value)
-        {
-            values.Enqueue(value);
-        }
     }
 }
