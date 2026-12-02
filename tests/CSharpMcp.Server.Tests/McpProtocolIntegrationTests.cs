@@ -165,6 +165,70 @@ public sealed class McpProtocolIntegrationTests
     }
 
     [Fact]
+    public async Task ServerBypassesAnSdklessWindowsHostAndLoadsAWorkspace()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        MsBuildBootstrap.Register();
+        var sdkHost = MsBuildBootstrap.GetDotNetHostPath();
+        var sdkRoot = Path.GetDirectoryName(sdkHost)!;
+        var hostFxr = Assert.IsType<string>(Directory.EnumerateFiles(Path.Combine(sdkRoot, "host", "fxr"), "hostfxr.dll",
+            SearchOption.AllDirectories).OrderDescending(StringComparer.Ordinal).FirstOrDefault());
+        var testRoot = Directory.CreateTempSubdirectory("CSharpMCP-SdklessHost-");
+        try
+        {
+            var sdklessRoot = Path.Combine(testRoot.FullName, "sdkless");
+            var sdklessFxr = Path.Combine(sdklessRoot, Path.GetRelativePath(sdkRoot, hostFxr));
+            Directory.CreateDirectory(Path.GetDirectoryName(sdklessFxr)!);
+            File.Copy(sdkHost, Path.Combine(sdklessRoot, "dotnet.exe"));
+            File.Copy(hostFxr, sdklessFxr);
+            var project = Path.Combine(testRoot.FullName, "Fixture.csproj");
+            File.WriteAllText(project, """
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+                </Project>
+                """);
+            File.WriteAllText(Path.Combine(testRoot.FullName, "Fixture.cs"), "public sealed class Fixture { }");
+            var transport = new StdioClientTransport(new StdioClientTransportOptions
+            {
+                Name = "csharp-roslyn-sdkless-host-test",
+                Command = Path.ChangeExtension(typeof(McpToolResponse).Assembly.Location, ".exe"),
+                WorkingDirectory = testRoot.FullName,
+                EnvironmentVariables = new Dictionary<string, string?>
+                {
+                    ["PATH"] = string.Join(Path.PathSeparator, sdklessRoot, sdkRoot, Environment.SystemDirectory),
+                    ["DOTNET_HOST_PATH"] = null,
+                    ["DOTNET_ROOT"] = null,
+                    ["DOTNET_ROOT_X64"] = null,
+                    ["DOTNET_ROOT_X86"] = null,
+                    ["DOTNET_ROOT_ARM64"] = null,
+                    ["DOTNET_ROOT(x86)"] = null,
+                    ["DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR"] = null,
+                    ["CSHARPMCP_LOG_DIRECTORY"] = Path.Combine(testRoot.FullName, "logs")
+                },
+                ShutdownTimeout = TimeSpan.FromSeconds(10)
+            });
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            await using var client = await McpClient.CreateAsync(transport, cancellationToken: timeout.Token);
+            var arguments = new Dictionary<string, object?> { ["workspacePath"] = project };
+            var trust = await client.CallToolAsync("trust_solution", arguments, cancellationToken: timeout.Token);
+            Assert.False(trust.IsError ?? false);
+            var health = await client.CallToolAsync("workspace_health", arguments, cancellationToken: timeout.Token);
+            Assert.False(health.IsError ?? false);
+            var data = Assert.IsType<JsonElement>(health.StructuredContent).GetProperty("data");
+            Assert.Equal(1, data.GetProperty("projectCount").GetInt32());
+            Assert.Empty(data.GetProperty("loadDiagnostics").EnumerateArray());
+        }
+        finally
+        {
+            testRoot.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task DllApiCompatibilityUsesTheSdkHostWhenDotNetIsAbsentFromPath()
     {
         if (!OperatingSystem.IsWindows())

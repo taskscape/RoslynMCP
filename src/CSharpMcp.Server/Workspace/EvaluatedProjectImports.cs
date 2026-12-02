@@ -13,10 +13,10 @@ namespace CSharpMcp.Workspace;
 /// </summary>
 internal sealed record EvaluatedProjectInputs(
     IReadOnlySet<string> Imports,
-    IReadOnlySet<string> BinaryPaths,
-    EvaluatedCompileGlob[] CompileGlobs);
+    IReadOnlySet<string> ExactPaths,
+    EvaluatedInputGlob[] Globs);
 
-internal sealed record EvaluatedCompileGlob(string Directory, IMSBuildGlob Pattern);
+internal sealed record EvaluatedInputGlob(string Directory, IMSBuildGlob Pattern);
 
 internal static class EvaluatedProjectImports
 {
@@ -27,8 +27,8 @@ internal static class EvaluatedProjectImports
         CancellationToken cancellationToken)
     {
         var imports = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var binaryPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var compileGlobs = new List<EvaluatedCompileGlob>();
+        var exactPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var inputGlobs = new List<EvaluatedInputGlob>();
         var properties = new Dictionary<string, string>(workspaceProperties, StringComparer.OrdinalIgnoreCase)
         {
             ["DesignTimeBuild"] = "true",
@@ -59,17 +59,18 @@ internal static class EvaluatedProjectImports
                 var resolvedImports = resolved.Select(import => import.ImportingElement).ToHashSet();
                 foreach (var importedFile in importedFiles.Append(project.Xml))
                 {
-                    ReadUnresolvedImports(importedFile, project, resolvedImports, imports);
+                    ReadImportInputs(importedFile, project, resolvedImports, imports, inputGlobs);
                 }
 
                 var projectDirectory = Path.GetDirectoryName(project.FullPath)!;
-                var evaluatedBinaryPaths = project.GetItems("Reference").Select(item => item.GetMetadataValue("HintPath"))
-                    .Concat(project.GetItems("Analyzer").Select(item => item.EvaluatedInclude));
-                foreach (var evaluatedPath in evaluatedBinaryPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
+                var evaluatedPaths = project.GetItems("Reference").Select(item => item.GetMetadataValue("HintPath"))
+                    .Concat(project.GetItems("Analyzer").Select(item => item.EvaluatedInclude))
+                    .Append(project.GetPropertyValue("ProjectAssetsFile"));
+                foreach (var evaluatedPath in evaluatedPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
                 {
                     try
                     {
-                        binaryPaths.Add(Path.GetFullPath(evaluatedPath.Trim().Replace('\\', Path.DirectorySeparatorChar), projectDirectory));
+                        exactPaths.Add(Path.GetFullPath(evaluatedPath.Trim().Replace('\\', Path.DirectorySeparatorChar), projectDirectory));
                     }
                     catch (ArgumentException)
                     {
@@ -77,13 +78,13 @@ internal static class EvaluatedProjectImports
                     }
                 }
 
-                foreach (var glob in project.GetAllGlobs("Compile"))
+                foreach (var glob in project.GetAllGlobs("Compile").Concat(project.GetAllGlobs("AdditionalFiles")))
                 {
                     var roots = glob.IncludeGlobs.Select(spec => MSBuildGlob.Parse(projectDirectory, spec))
                         .Where(pattern => pattern.IsLegal)
                         .Select(pattern => Path.TrimEndingDirectorySeparator(pattern.FixedDirectoryPart))
                         .Distinct(StringComparer.OrdinalIgnoreCase);
-                    compileGlobs.AddRange(roots.Select(root => new EvaluatedCompileGlob(root, glob.MsBuildGlob)));
+                    inputGlobs.AddRange(roots.Select(root => new EvaluatedInputGlob(root, glob.MsBuildGlob)));
                 }
 
                 collection.UnloadProject(project);
@@ -95,24 +96,31 @@ internal static class EvaluatedProjectImports
             }
         }
 
-        return new EvaluatedProjectInputs(imports, binaryPaths, compileGlobs.ToArray());
+        return new EvaluatedProjectInputs(imports, exactPaths, inputGlobs.ToArray());
     }
 
-    private static void ReadUnresolvedImports(
+    private static void ReadImportInputs(
         ProjectRootElement file,
         MSBuildProject project,
         IReadOnlySet<ProjectImportElement> resolvedImports,
-        HashSet<string> paths)
+        HashSet<string> paths,
+        List<EvaluatedInputGlob> globs)
     {
         var directory = Path.GetDirectoryName(file.FullPath)!;
+        var toolsetDirectory = project.GetPropertyValue("MSBuildToolsPath");
+        // The SDK imports machine- and user-wide extension globs. Keep their resolved files
+        // in Imports without adding recursive watchers over global extension directories.
+        var monitorGlobs = string.IsNullOrEmpty(toolsetDirectory) ||
+                           !SolutionWorkspaceCache.IsWithinDirectory(directory, toolsetDirectory);
         foreach (var import in file.Imports)
         {
-            if (resolvedImports.Contains(import) || !string.IsNullOrEmpty(import.Sdk))
+            var wasResolved = resolvedImports.Contains(import);
+            if (!string.IsNullOrEmpty(import.Sdk) || wasResolved && !monitorGlobs)
             {
                 continue;
             }
 
-            // Only substitute simple properties in an import that MSBuild did not evaluate.
+            // Substitute simple properties in the context of the importing file.
             var expanded = Regex.Replace(import.Project, @"\$\(([\w.-]+)\)", match =>
             {
                 var name = match.Groups[1].Value;
@@ -126,10 +134,17 @@ internal static class EvaluatedProjectImports
                     _ => project.GetPropertyValue(name)
                 };
             });
-            foreach (var value in expanded.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            foreach (var value in expanded.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                var path = SolutionWorkspaceCache.ResolveLiteralPath(value, directory);
-                if (path is not null)
+                if (value.IndexOfAny(['*', '?']) >= 0)
+                {
+                    if (monitorGlobs && !value.Contains("$(", StringComparison.Ordinal) && !value.Contains("@(", StringComparison.Ordinal) &&
+                        !value.Contains("%(", StringComparison.Ordinal) && MSBuildGlob.Parse(directory, value) is { IsLegal: true } glob)
+                    {
+                        globs.Add(new EvaluatedInputGlob(Path.TrimEndingDirectorySeparator(glob.FixedDirectoryPart), glob));
+                    }
+                }
+                else if (!wasResolved && SolutionWorkspaceCache.ResolveLiteralPath(value, directory) is { } path)
                 {
                     paths.Add(path);
                 }

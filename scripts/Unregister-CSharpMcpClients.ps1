@@ -12,22 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'CSharpMcpClientRegistration.ps1')
 
-if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf))
-{
-    Write-Host 'No installer registration state exists; no MCP client registrations will be removed.'
-    exit 0
-}
-
-$state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-$serverPath = [System.IO.Path]::GetFullPath([string] $state.ServerPath)
 $unregistrationCmdlet = $PSCmdlet
-
-if ([string]::IsNullOrWhiteSpace($RecoveryPath))
-{
-    $RecoveryPath = Get-RegistrationRecoveryPath -ServerPath $serverPath
-}
-$RecoveryPath = [System.IO.Path]::GetFullPath($RecoveryPath)
-$resolvedStatePath = [System.IO.Path]::GetFullPath($StatePath)
 
 function Remove-OwnedRegistration
 {
@@ -69,7 +54,7 @@ function Remove-OwnedRegistration
             }
             elseif (-not $unregistrationCmdlet.ShouldProcess($Client, 'Remove installer-owned csharp_roslyn registration'))
             {
-                return
+                return 'Removal was skipped.'
             }
             else
             {
@@ -90,52 +75,114 @@ function Remove-OwnedRegistration
     return $failure
 }
 
-$unresolved = @(
-    foreach ($registration in @($state.Registrations))
+$registrationLock = Enter-ClientRegistrationLock
+try
+{
+    $resolvedStatePath = [System.IO.Path]::GetFullPath($StatePath)
+    if (-not (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf))
     {
-        if ($registration.Client -notin @('Codex', 'Claude') -or
-            (-not [bool] $registration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $registration)))
-        {
-            continue
-        }
+        Write-Host 'No installer registration state exists; no MCP client registrations will be removed.'
+        exit 0
+    }
 
-        $expectedConfiguration = Get-InstallerClientConfiguration -Registration $registration
-        $failure = Remove-OwnedRegistration -Client $registration.Client -ExpectedConfiguration $expectedConfiguration
-        if ($failure)
+    $state = Get-Content -LiteralPath $resolvedStatePath -Raw | ConvertFrom-Json
+    $serverPath = [System.IO.Path]::GetFullPath([string] $state.ServerPath)
+    if ([string]::IsNullOrWhiteSpace($RecoveryPath))
+    {
+        $RecoveryPath = Get-RegistrationRecoveryPath -ServerPath $serverPath
+    }
+    $RecoveryPath = [System.IO.Path]::GetFullPath($RecoveryPath)
+    $isRecoveryRetry = $resolvedStatePath -ieq $RecoveryPath
+
+    $recoveryState = $null
+    $canUpdateRecovery = $true
+    if (-not $isRecoveryRetry -and [System.IO.File]::Exists($RecoveryPath))
+    {
+        $canUpdateRecovery = $false
+        try
         {
-            [pscustomobject]@{
-                Client = $registration.Client
-                Status = 'cleanup-pending'
-                InstalledByInstaller = [bool] $registration.InstalledByInstaller
-                AwaitingVerification = Test-PendingClientRegistration -Registration $registration
-                ExpectedConfiguration = $expectedConfiguration
-                Details = $failure
+            $previousRecovery = Get-Content -LiteralPath $RecoveryPath -Raw | ConvertFrom-Json
+            if ($null -ne $previousRecovery -and $previousRecovery.PSObject.Properties['ServerPath'] -and
+                $previousRecovery.PSObject.Properties['Registrations'] -and [string] $previousRecovery.ServerPath -ieq $serverPath)
+            {
+                $recoveryState = $previousRecovery
+                $canUpdateRecovery = $true
+            }
+        }
+        catch { Write-Warning "Could not read the previous uninstall recovery record at '$RecoveryPath': $($_.Exception.Message)" }
+    }
+
+    # A repair may have copied an ownership record from recovery into active state.
+    # Attempt cleanup once per client and keep recovery-only clients in the retry set.
+    $ownedRegistrations = [ordered]@{}
+    foreach ($record in @($recoveryState, $state))
+    {
+        if ($null -eq $record) { continue }
+        foreach ($registration in $record.Registrations)
+        {
+            if ($registration.Client -in @('Codex', 'Claude') -and
+                ([bool] $registration.InstalledByInstaller -or (Test-PendingClientRegistration -Registration $registration)))
+            {
+                $ownedRegistrations[$registration.Client] = $registration
             }
         }
     }
-)
 
-if ($unresolved.Count -gt 0)
-{
-    if ($PSCmdlet.ShouldProcess($RecoveryPath, 'Retain unresolved client cleanup state'))
+    $unresolved = @(
+        foreach ($registration in $ownedRegistrations.Values)
+        {
+            $expectedConfiguration = Get-InstallerClientConfiguration -Registration $registration
+            $failure = Remove-OwnedRegistration -Client $registration.Client -ExpectedConfiguration $expectedConfiguration
+            if ($failure)
+            {
+                [pscustomobject]@{
+                    Client = $registration.Client
+                    Status = 'cleanup-pending'
+                    InstalledByInstaller = [bool] $registration.InstalledByInstaller
+                    AwaitingVerification = Test-PendingClientRegistration -Registration $registration
+                    ExpectedConfiguration = $expectedConfiguration
+                    Details = $failure
+                }
+            }
+        }
+    )
+
+    if ($unresolved.Count -gt 0)
     {
-        Write-RegistrationJson -Path $RecoveryPath -State ([pscustomobject]@{
-            ServerPath = $serverPath
-            AttemptedAt = [DateTimeOffset]::Now
-            Registrations = $unresolved
-        })
-        if ($RemoveInstallerState -and $resolvedStatePath -ine $RecoveryPath)
+        if ($PSCmdlet.ShouldProcess($RecoveryPath, 'Retain unresolved client cleanup state'))
+        {
+            if (-not $canUpdateRecovery)
+            {
+                throw "Could not update the existing uninstall recovery record at '$RecoveryPath'. The installer state was retained at '$resolvedStatePath'."
+            }
+            Write-RegistrationJson -Path $RecoveryPath -State ([pscustomobject]@{
+                ServerPath = $serverPath
+                AttemptedAt = [DateTimeOffset]::Now
+                Registrations = $unresolved
+            })
+            if ($RemoveInstallerState -and -not $isRecoveryRetry)
+            {
+                [System.IO.File]::Delete($resolvedStatePath)
+            }
+            Write-Warning "Client cleanup remains pending. After restoring the client CLI, run Unregister-CSharpMcpClients.ps1 from a source checkout or current installation with -StatePath '$RecoveryPath'."
+            exit 1
+        }
+    }
+    else
+    {
+        if (($isRecoveryRetry -or $null -ne $recoveryState) -and $PSCmdlet.ShouldProcess($RecoveryPath, 'Remove completed client cleanup state'))
+        {
+            [System.IO.File]::Delete($RecoveryPath)
+        }
+        if ($RemoveInstallerState -and -not $isRecoveryRetry -and $PSCmdlet.ShouldProcess($resolvedStatePath, 'Remove installer registration state'))
         {
             [System.IO.File]::Delete($resolvedStatePath)
         }
-        Write-Warning "Client cleanup remains pending. After restoring the client CLI, run Unregister-CSharpMcpClients.ps1 from a source checkout or current installation with -StatePath '$RecoveryPath'."
-        exit 1
     }
 }
-elseif (($RemoveInstallerState -or $resolvedStatePath -ieq $RecoveryPath) -and
-    $PSCmdlet.ShouldProcess($resolvedStatePath, 'Remove completed client cleanup state'))
+finally
 {
-    [System.IO.File]::Delete($resolvedStatePath)
+    Exit-ClientRegistrationLock -Mutex $registrationLock
 }
 
 # Installed skills are intentionally retained because users may have modified or referenced them after installation.

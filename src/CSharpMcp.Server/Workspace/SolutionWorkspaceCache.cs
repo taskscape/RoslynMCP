@@ -271,6 +271,13 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             : Path.GetFullPath(path.Replace('\\', Path.DirectorySeparatorChar), directory);
     }
 
+    internal static bool IsWithinDirectory(string path, string directory)
+    {
+        var relative = Path.GetRelativePath(directory, path);
+        return !Path.IsPathRooted(relative) && relative != ".." &&
+               !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Owns one load gate, workspace, change watcher, and immutable solution snapshot.
     /// </summary>
@@ -305,7 +312,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         private long reloadCount;
         private long incompleteLoadTimestamp;
         private TimeSpan lastLoadDuration;
-        private bool collectingCompileInputs;
+        private bool collectingInputGlobs;
         private bool disposed;
 
         public WorkspaceEntry(
@@ -391,11 +398,11 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 ResetInvalidationAndRemoveFailedWatchers();
                 var loadStartedAt = DateTime.UtcNow;
                 var stopwatch = Stopwatch.StartNew();
-                Volatile.Write(ref collectingCompileInputs, true);
-                UpdateWatchers([], watchInputs.CompileGlobs, removeUnused: false);
+                Volatile.Write(ref collectingInputGlobs, true);
+                UpdateWatchers([], watchInputs.Globs, removeUnused: false);
                 var declaredProjects = await ReadDeclaredProjectPathsAsync(cancellationToken).ConfigureAwait(false);
                 var declaredProjectStamps = declaredProjects.ToDictionary(path => path, InputFileStamp.Read, StringComparer.OrdinalIgnoreCase);
-                UpdateWatchers(declaredProjects, watchInputs.CompileGlobs, removeUnused: false);
+                UpdateWatchers(declaredProjects, watchInputs.Globs, removeUnused: false);
 
                 var loadDiagnostics = new List<string>();
                 var loadFailed = false;
@@ -469,7 +476,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
             finally
             {
-                Volatile.Write(ref collectingCompileInputs, false);
+                Volatile.Write(ref collectingInputGlobs, false);
                 loadGate.Release();
                 loadedWorkspace?.Release();
             }
@@ -569,7 +576,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
         }
 
         private IReadOnlySet<string> UpdateWatchers(
-            IEnumerable<string> projectPaths, EvaluatedCompileGlob[] compileGlobs, bool removeUnused)
+            IEnumerable<string> projectPaths, EvaluatedInputGlob[] globs, bool removeUnused)
         {
             var projectDirectories = projectPaths.Select(path => Path.GetDirectoryName(path)!)
                 .Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists).OrderBy(directory => directory.Length);
@@ -588,7 +595,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
 
             var watchedDirectories = new HashSet<string>(projectWatchRoots, StringComparer.OrdinalIgnoreCase);
-            foreach (var directory in compileGlobs.Select(glob => glob.Directory)
+            foreach (var directory in globs.Select(glob => glob.Directory)
                          .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(directory => directory.Length))
             {
                 var existing = directory;
@@ -603,7 +610,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                 }
             }
 
-            Volatile.Write(ref watchInputs, new WatchInputs(projectWatchRoots, compileGlobs));
+            Volatile.Write(ref watchInputs, new WatchInputs(projectWatchRoots, globs));
             foreach (var directory in watchedDirectories.Where(directory => !watchers.ContainsKey(directory)))
             {
                 try
@@ -612,8 +619,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                     watchers.Add(directory, CreateWatcher(directory));
                     if (removeUnused && !hadCoverage)
                     {
-                        // MSBuild found a project outside the pre-discovered graph. Validate its source
-                        // set by reloading with this watcher active before reusing the result.
+                        // Validate inputs outside the pre-discovered graph with this watcher running.
                         Invalidate("NewExternalWatchRoot", directory);
                     }
                 }
@@ -646,7 +652,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             var projects = solution.Projects.ToArray();
             var projectPaths = projects.Select(project => project.FilePath).OfType<string>()
                 .Concat(declaredProjectStamps.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var watchedDirectories = UpdateWatchers(projectPaths, evaluatedInputs.CompileGlobs, removeUnused: true);
+            var watchedDirectories = UpdateWatchers(projectPaths, evaluatedInputs.Globs, removeUnused: true);
             var inputPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var buildFiles = new HashSet<string>(projectPaths, StringComparer.OrdinalIgnoreCase);
             var exactInputPaths = new HashSet<string>(projectPaths, StringComparer.OrdinalIgnoreCase);
@@ -669,7 +675,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
 
             AddImportedBuildFiles(buildFiles, inputPaths, exactInputPaths, cancellationToken);
             inputPaths.UnionWith(evaluatedInputs.Imports);
-            exactInputPaths.UnionWith(evaluatedInputs.BinaryPaths);
+            exactInputPaths.UnionWith(evaluatedInputs.ExactPaths);
             AddFilteredSolutionPath(inputPaths);
             foreach (var project in projects)
             {
@@ -879,7 +885,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
 
             // Until MSBuild supplies the new patterns, a matching file may arrive under any active watcher.
-            if (changeType != WatcherChangeTypes.Changed && Volatile.Read(ref collectingCompileInputs) &&
+            if (changeType != WatcherChangeTypes.Changed && Volatile.Read(ref collectingInputGlobs) &&
                 !IsIgnoredBuildPath(Path.GetRelativePath(directory, path)))
             {
                 return true;
@@ -887,7 +893,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
 
             // Only project watchers use the general extension list. An extra watcher can cover the
             // nearest existing ancestor of a missing glob root and must ignore unrelated siblings.
-            foreach (var glob in inputs.CompileGlobs)
+            foreach (var glob in inputs.Globs)
             {
                 var insideGlob = IsWithinDirectory(path, glob.Directory);
                 if (insideGlob && glob.Pattern.IsMatch(path))
@@ -920,13 +926,6 @@ internal sealed class SolutionWorkspaceCache : IDisposable
             }
         }
 
-        private static bool IsWithinDirectory(string path, string directory)
-        {
-            var relative = Path.GetRelativePath(directory, path);
-            return !Path.IsPathRooted(relative) && relative != ".." &&
-                   !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
-        }
-
         private static bool IsIgnoredBuildPath(string path)
         {
             return path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
@@ -936,7 +935,7 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                                 segment.Equals(".vs", StringComparison.OrdinalIgnoreCase));
         }
 
-        private sealed record WatchInputs(IReadOnlySet<string> ProjectDirectories, EvaluatedCompileGlob[] CompileGlobs);
+        private sealed record WatchInputs(IReadOnlySet<string> ProjectDirectories, EvaluatedInputGlob[] Globs);
     }
 
     private sealed class WorkspaceEvaluation(MSBuildWorkspace workspace)

@@ -246,6 +246,7 @@ try
     $fakeCodex = @'
 @echo off
 if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
+  if "%FAKE_MCP_EXISTING%"=="concurrent" if not exist "%FAKE_MCP_LOG%.ready" goto concurrent_lookup
   if "%FAKE_MCP_EXISTING%"=="error" goto lookup_error
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
   if "%FAKE_MCP_EXISTING%"=="uninstall-retry" goto transient_lookup
@@ -292,6 +293,10 @@ exit /b 1
 :lookup_error
 echo Temporary configuration lock 1>&2
 exit /b 2
+:concurrent_lookup
+powershell.exe -NoProfile -File "%FAKE_MCP_LOG%.wait.ps1"
+if errorlevel 1 exit /b 2
+goto absent
 :transient_lookup
 if exist "%FAKE_MCP_LOG%.codex-retry" goto recovered
 echo retry>"%FAKE_MCP_LOG%.codex-retry"
@@ -320,6 +325,7 @@ exit /b 0
 @echo off
 if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="error" goto lookup_error
+  if "%FAKE_MCP_EXISTING%"=="claude-error" goto lookup_error
   if "%FAKE_MCP_EXISTING%"=="transient" goto transient_lookup
   if "%FAKE_MCP_EXISTING%"=="project" goto project_scope
   if "%FAKE_MCP_EXISTING%"=="argument" goto wrapper_argument
@@ -759,6 +765,142 @@ command = 'tool.exe'
         if (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added")
         {
             throw 'Uninstall must be able to remove the registration a same-path reinstall adopted.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'partial-reinstall.log'
+        $partialStatePath = "$env:FAKE_MCP_LOG.state.json"
+        $partialRecoveryPath = "$env:FAKE_MCP_LOG.recovery.json"
+        & $registerClients -ServerPath $fakeServerPath -Client Both -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath
+        $env:FAKE_MCP_EXISTING = 'error'
+        & $unregisterClients -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath -RemoveInstallerState
+        $initialRecovery = Get-Content -LiteralPath $partialRecoveryPath -Raw | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 1 -or @($initialRecovery.Registrations).Count -ne 2)
+        {
+            throw 'The partial reinstall fixture must start with both clients pending recovery.'
+        }
+
+        $env:FAKE_MCP_EXISTING = '0'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath
+        $env:FAKE_MCP_EXISTING = 'claude-error'
+        & $unregisterClients -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath -RemoveInstallerState
+        $partialRecovery = Get-Content -LiteralPath $partialRecoveryPath -Raw | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 1 -or (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added") -or
+            @($partialRecovery.Registrations).Count -ne 1 -or $partialRecovery.Registrations[0].Client -ne 'Claude')
+        {
+            throw 'Cleanup after a one-client repair must retain only the client that is still unresolved.'
+        }
+
+        $env:FAKE_MCP_EXISTING = '0'
+        & $registerClients -ServerPath $fakeServerPath -Client Codex -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath
+        & $unregisterClients -StatePath $partialStatePath -RecoveryPath $partialRecoveryPath -RemoveInstallerState
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $partialRecoveryPath) -or
+            (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.claude-added"))
+        {
+            throw 'Successful cleanup must retire the matching recovery record imported by a one-client repair.'
+        }
+        & (Join-Path $temporaryRoot 'claude.cmd') mcp add --transport stdio --scope user csharp_roslyn -- $fakeServerPath
+        & $unregisterClients -StatePath $partialRecoveryPath -RecoveryPath $partialRecoveryPath
+        if (-not (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.claude-added"))
+        {
+            throw 'A completed recovery record must not claim ownership of a later manual registration.'
+        }
+
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'concurrent-registration.log'
+        $env:FAKE_MCP_EXISTING = 'concurrent'
+        $concurrentStatePath = "$env:FAKE_MCP_LOG.state.json"
+        $concurrentRecoveryPath = "$env:FAKE_MCP_LOG.recovery.json"
+        @'
+[System.IO.File]::WriteAllText("$env:FAKE_MCP_LOG.ready", 'ready')
+for ($attempt = 0; $attempt -lt 300; $attempt++)
+{
+    if ([System.IO.File]::Exists("$env:FAKE_MCP_LOG.release")) { exit 0 }
+    Start-Sleep -Milliseconds 50
+}
+exit 1
+'@ | Set-Content -LiteralPath "$env:FAKE_MCP_LOG.wait.ps1" -Encoding ASCII
+        $shellName = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
+        function Get-RegistrationProcessDiagnostics
+        {
+            param([psobject] $RegistrationProcess)
+
+            $child = $RegistrationProcess.Process
+            $exitCode = if ($child.HasExited) { $child.ExitCode } else { 'still running' }
+            $stdout = if ($RegistrationProcess.Stdout.Status -eq 'RanToCompletion') { $RegistrationProcess.Stdout.Result }
+            $stderr = if ($RegistrationProcess.Stderr.Status -eq 'RanToCompletion') { $RegistrationProcess.Stderr.Result }
+            return "Process $($child.Id) (exit: '$exitCode')`nstdout: $stdout`nstderr: $stderr"
+        }
+
+        $registrationProcesses = [ordered]@{}
+        try
+        {
+            foreach ($clientName in @('Codex', 'Claude'))
+            {
+                $arguments = @(
+                    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$registerClients`"",
+                    '-ServerPath', "`"$fakeServerPath`"", '-Client', $clientName,
+                    '-StatePath', "`"$concurrentStatePath`"", '-RecoveryPath', "`"$concurrentRecoveryPath`""
+                )
+                $startInfo = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $shellName), ($arguments -join ' '))
+                $startInfo.UseShellExecute = $false
+                $startInfo.CreateNoWindow = $true
+                $startInfo.RedirectStandardOutput = $true
+                $startInfo.RedirectStandardError = $true
+                $process = [System.Diagnostics.Process]::Start($startInfo)
+                $registrationProcess = [pscustomobject]@{
+                    Process = $process
+                    Stdout = $process.StandardOutput.ReadToEndAsync()
+                    Stderr = $process.StandardError.ReadToEndAsync()
+                }
+                $registrationProcesses[$clientName] = $registrationProcess
+                if ($clientName -eq 'Codex')
+                {
+                    for ($attempt = 0; $attempt -lt 120 -and -not $process.HasExited; $attempt++)
+                    {
+                        if ([System.IO.File]::Exists("$env:FAKE_MCP_LOG.ready")) { break }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    if (-not [System.IO.File]::Exists("$env:FAKE_MCP_LOG.ready"))
+                    {
+                        throw "The registration concurrency fixture did not reach blocked Codex discovery.`n$(Get-RegistrationProcessDiagnostics $registrationProcess)"
+                    }
+                }
+                elseif ($process.WaitForExit(5000))
+                {
+                    throw "A second registration helper completed while the first held an in-flight client lookup.`n$(Get-RegistrationProcessDiagnostics $registrationProcess)"
+                }
+            }
+
+            [System.IO.File]::WriteAllText("$env:FAKE_MCP_LOG.release", 'release')
+            foreach ($clientName in $registrationProcesses.Keys)
+            {
+                $registrationProcess = $registrationProcesses[$clientName]
+                $process = $registrationProcess.Process
+                if (-not $process.WaitForExit(20000) -or $process.ExitCode -ne 0)
+                {
+                    throw "The $clientName registration helper failed.`n$(Get-RegistrationProcessDiagnostics $registrationProcess)"
+                }
+            }
+        }
+        finally
+        {
+            [System.IO.File]::WriteAllText("$env:FAKE_MCP_LOG.release", 'release')
+            foreach ($registrationProcess in $registrationProcesses.Values)
+            {
+                $process = $registrationProcess.Process
+                if (-not $process.WaitForExit(20000)) { $process.Kill() }
+                $process.Dispose()
+            }
+        }
+        $concurrentState = Get-Content -LiteralPath $concurrentStatePath -Raw | ConvertFrom-Json
+        if (@($concurrentState.Registrations | Where-Object InstalledByInstaller).Count -ne 2)
+        {
+            throw 'Concurrent client-specific registration helpers must retain ownership of both installations.'
+        }
+        & $unregisterClients -StatePath $concurrentStatePath -RecoveryPath $concurrentRecoveryPath -RemoveInstallerState
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added") -or
+            (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.claude-added"))
+        {
+            throw 'Uninstall must remove both registrations from the concurrent repair fixture.'
         }
 
         $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'hanging-client.log'

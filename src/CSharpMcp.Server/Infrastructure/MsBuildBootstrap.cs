@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using Microsoft.Build.Locator;
 
@@ -24,7 +26,7 @@ internal static class MsBuildBootstrap
         {
             if (!MSBuildLocator.IsRegistered)
             {
-                AddWindowsSdkHostFallback();
+                SelectWindowsSdkHost();
                 var options = new VisualStudioInstanceQueryOptions
                 {
                     DiscoveryTypes = VisualStudioInstanceQueryOptions.Default.DiscoveryTypes,
@@ -59,8 +61,9 @@ internal static class MsBuildBootstrap
     {
         var executable = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
         var path = Environment.GetEnvironmentVariable("PATH");
-        if (FindDotNetHost(GetPathDirectories(path).Select(directory => Path.Combine(directory, executable))) is null &&
-            FindRegisteredDotNetHost() is { } sdkHost)
+        var firstHost = FindDotNetHost(GetPathDirectories(path).Select(directory => Path.Combine(directory, executable)));
+        if (FindRegisteredDotNetHost() is { } sdkHost && !string.Equals(firstHost, sdkHost,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
         {
             // MSBuildWorkspace launches its initial build host by executable name before it selects a project SDK.
             var sdkDirectory = Path.GetDirectoryName(sdkHost);
@@ -68,18 +71,79 @@ internal static class MsBuildBootstrap
         }
     }
 
-    private static void AddWindowsSdkHostFallback()
+    private static void SelectWindowsSdkHost()
     {
-        if (!OperatingSystem.IsWindows() || FindDotNetHost(EnumerateDotNetHosts("dotnet.exe")) is not null)
+        if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
-        var host = FindDotNetHost(GetConventionalWindowsHosts());
+        var host = EnumerateDotNetHosts("dotnet.exe").Concat(GetConventionalWindowsHosts())
+            .OfType<string>()
+            .Where(path => Path.IsPathFullyQualified(path) && File.Exists(path))
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(CanResolveSdk);
         if (host is not null)
         {
-            // Setup may find an SDK before a running client receives the updated PATH.
+            // MSBuildLocator honors this host before consulting the inherited PATH.
             Environment.SetEnvironmentVariable("DOTNET_HOST_PATH", host);
+        }
+    }
+
+    private static bool CanResolveSdk(string host)
+    {
+        try
+        {
+            using (var executable = new PEReader(File.OpenRead(host)))
+            {
+                var machine = executable.PEHeaders.CoffHeader.Machine;
+                var matchingArchitecture = RuntimeInformation.ProcessArchitecture switch
+                {
+                    Architecture.X64 => machine == Machine.Amd64,
+                    Architecture.X86 => machine == Machine.I386,
+                    Architecture.Arm64 => machine == Machine.Arm64,
+                    Architecture.Arm => machine == Machine.ArmThumb2,
+                    _ => true
+                };
+                if (!matchingArchitecture)
+                {
+                    return false;
+                }
+            }
+
+            using var process = Process.Start(new ProcessStartInfo(host, "--version")
+            {
+                WorkingDirectory = AppContext.BaseDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            if (process is null)
+            {
+                return false;
+            }
+
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(5_000) || !Task.WaitAll([output, error], TimeSpan.FromSeconds(1)))
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+
+                return false;
+            }
+
+            return process.ExitCode == 0 && Version.TryParse(output.Result.Trim().Split('-', 2)[0], out var version) &&
+                version.Major >= Environment.Version.Major;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or BadImageFormatException or
+            System.ComponentModel.Win32Exception or InvalidOperationException or AggregateException)
+        {
+            return false;
         }
     }
 

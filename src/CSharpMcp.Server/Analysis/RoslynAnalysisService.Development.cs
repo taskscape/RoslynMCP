@@ -764,51 +764,7 @@ internal sealed partial class RoslynAnalysisService
                         continue;
                     }
 
-                    INamedTypeSymbol? service = null;
-                    INamedTypeSymbol? implementation = null;
-                    string? factory = null;
-                    var shape = "unknown";
-                    if (invocation.TargetMethod.TypeArguments.Length >= 2)
-                    {
-                        service = invocation.TargetMethod.TypeArguments[0] as INamedTypeSymbol;
-                        implementation = invocation.TargetMethod.TypeArguments[1] as INamedTypeSymbol;
-                        shape = "two-generic";
-                    }
-                    else if (invocation.TargetMethod.TypeArguments.Length == 1)
-                    {
-                        service = invocation.TargetMethod.TypeArguments[0] as INamedTypeSymbol;
-                        implementation = service;
-                        shape = invocation.Arguments.Any(argument => argument.Value is IAnonymousFunctionOperation or IDelegateCreationOperation)
-                            ? "single-generic-factory"
-                            : "single-generic";
-                    }
-
-                    var typeOfArguments = invocation.Arguments.Select(argument => argument.Value)
-                        .OfType<ITypeOfOperation>()
-                        .Select(operation => operation.TypeOperand as INamedTypeSymbol)
-                        .Where(type => type is not null)
-                        .Cast<INamedTypeSymbol>()
-                        .ToArray();
-                    if (typeOfArguments.Length >= 2)
-                    {
-                        service = typeOfArguments[0];
-                        implementation = typeOfArguments[1];
-                        shape = "typeof-pair";
-                    }
-
-                    var factoryArgument = invocation.Arguments.FirstOrDefault(argument =>
-                        argument.Value is IAnonymousFunctionOperation or IDelegateCreationOperation);
-                    if (factoryArgument is not null)
-                    {
-                        factory = Trim(factoryArgument.Syntax.ToString(), MaximumExcerptLength);
-                        var returnedType = factoryArgument.Value switch
-                        {
-                            IDelegateCreationOperation { Target: IAnonymousFunctionOperation anonymous } => anonymous.Symbol.ReturnType as INamedTypeSymbol,
-                            IAnonymousFunctionOperation anonymous => anonymous.Symbol.ReturnType as INamedTypeSymbol,
-                            _ => null
-                        };
-                        implementation ??= returnedType;
-                    }
+                    var (service, implementation, factoryArgument, shape) = GetDiRegistrationTypes(invocation, confidence);
 
                     if (!matchesRegistration(service, implementation, lifetime))
                     {
@@ -819,7 +775,7 @@ internal sealed partial class RoslynAnalysisService
                         lifetime,
                         service,
                         implementation,
-                        factory,
+                        factoryArgument is null ? null : Trim(factoryArgument.Syntax.ToString(), MaximumExcerptLength),
                         invocation.TargetMethod,
                         confidence,
                         shape,
@@ -833,6 +789,123 @@ internal sealed partial class RoslynAnalysisService
         }
 
         return results;
+    }
+
+    private static (INamedTypeSymbol? Service, INamedTypeSymbol? Implementation, IArgumentOperation? Factory, string Shape)
+        GetDiRegistrationTypes(IInvocationOperation invocation, string confidence)
+    {
+        var typeArguments = invocation.TargetMethod.TypeArguments;
+        var factory = invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Name == "implementationFactory")
+            ?? invocation.Arguments.FirstOrDefault(argument => argument.Value is IAnonymousFunctionOperation or IDelegateCreationOperation);
+        var instance = invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Name == "implementationInstance");
+        if (typeArguments.Length >= 2)
+        {
+            return (typeArguments[0] as INamedTypeSymbol, typeArguments[1] as INamedTypeSymbol, factory, "two-generic");
+        }
+
+        if (typeArguments.Length == 1)
+        {
+            var genericService = typeArguments[0] as INamedTypeSymbol;
+            if (factory is not null)
+            {
+                return (genericService, GetFactoryImplementationType(factory.Value), factory, "single-generic-factory");
+            }
+
+            return (genericService, instance is null ? genericService : GetConstructedImplementationType(instance.Value), null, "single-generic");
+        }
+
+        var serviceArgument = invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Name == "serviceType");
+        var implementationArgument = invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Name == "implementationType");
+        var service = GetTypeOfArgument(serviceArgument);
+        if (implementationArgument is not null)
+        {
+            return (service, GetTypeOfArgument(implementationArgument), factory, "typeof-pair");
+        }
+
+        if (serviceArgument is not null)
+        {
+            if (factory is not null)
+            {
+                return (service, GetFactoryImplementationType(factory.Value), factory, "typeof-factory");
+            }
+
+            return instance is null
+                ? (service, service, null, "typeof-single")
+                : (service, GetConstructedImplementationType(instance.Value), null, "typeof-instance");
+        }
+
+        if (confidence == "compiler-bound-convention")
+        {
+            // Custom APIs without standard parameter names can still supply positional convention evidence.
+            var typeOfArguments = invocation.Arguments.OrderBy(argument => argument.Parameter?.Ordinal)
+                .Select(GetTypeOfArgument)
+                .OfType<INamedTypeSymbol>()
+                .Take(2)
+                .ToArray();
+            if (typeOfArguments.Length == 2)
+            {
+                return (typeOfArguments[0], typeOfArguments[1], factory, "typeof-pair");
+            }
+        }
+
+        return (null, factory is null ? null : GetFactoryImplementationType(factory.Value), factory, "unknown");
+    }
+
+    private static INamedTypeSymbol? GetTypeOfArgument(IArgumentOperation? argument) =>
+        argument is not null && UnwrapDiConversions(argument.Value) is ITypeOfOperation { TypeOperand: INamedTypeSymbol type }
+            ? type
+            : null;
+
+    private static INamedTypeSymbol? GetFactoryImplementationType(IOperation value)
+    {
+        var operation = UnwrapDiConversions(value);
+        if (operation is IDelegateCreationOperation creation)
+        {
+            operation = creation.Target;
+        }
+
+        if (operation is not IAnonymousFunctionOperation factory)
+        {
+            return null;
+        }
+
+        INamedTypeSymbol? implementation = null;
+        var pending = new Stack<IOperation>(factory.Body.ChildOperations);
+        while (pending.TryPop(out var child))
+        {
+            if (child is IReturnOperation { Kind: OperationKind.Return, ReturnedValue: { } result })
+            {
+                var returnedType = GetConstructedImplementationType(result);
+                if (returnedType is null || implementation is not null && !SymbolEqualityComparer.Default.Equals(implementation, returnedType))
+                {
+                    return null;
+                }
+
+                implementation = returnedType;
+            }
+            else if (child is not (IAnonymousFunctionOperation or ILocalFunctionOperation))
+            {
+                foreach (var nested in child.ChildOperations)
+                {
+                    pending.Push(nested);
+                }
+            }
+        }
+
+        return implementation;
+    }
+
+    private static INamedTypeSymbol? GetConstructedImplementationType(IOperation value) =>
+        UnwrapDiConversions(value) is IObjectCreationOperation { Type: INamedTypeSymbol type } ? type : null;
+
+    private static IOperation UnwrapDiConversions(IOperation value)
+    {
+        while (value is IConversionOperation { IsImplicit: true, Conversion.IsUserDefined: false } conversion)
+        {
+            value = conversion.Operand;
+        }
+
+        return value;
     }
 
     private static bool TryClassifyDiMethod(IMethodSymbol method, out string lifetime, out string confidence)

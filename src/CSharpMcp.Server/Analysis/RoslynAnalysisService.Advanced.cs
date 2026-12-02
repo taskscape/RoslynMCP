@@ -7,6 +7,7 @@ using CSharpMcp.Infrastructure;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using Serilog;
 
 namespace CSharpMcp.Analysis;
@@ -19,6 +20,10 @@ internal sealed partial class RoslynAnalysisService
     private static readonly JsonSerializerOptions ApiJsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly Regex StackFramePattern = new(
         @"\bat\s+(?<symbol>[^\r\n]+?)(?:\s+in\s+(?<file>.*?):line\s+(?<line>\d+))?\s*$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant,
+        TimeSpan.FromSeconds(1));
+    private static readonly Regex LocalFunctionStackPattern = new(
+        @"^(?<type>.+?)(?:[.+]<>c__DisplayClass\d+_\d+)?(?:[.+]<|\.)<(?<owner><[^>]+>\$|[^<>]+)>g__(?<method>[^|]+)\|\d+(?:_\d+)?(?:>d(?:__\d+)?\.MoveNext)?(?:\[[^\r\n]*\])?(?<signature>\([^\r\n]*\))?$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant,
         TimeSpan.FromSeconds(1));
     private static readonly SymbolDisplayFormat StackTypeFormat = new(
@@ -308,6 +313,7 @@ internal sealed partial class RoslynAnalysisService
                     continue;
                 }
 
+                var seenReferences = new HashSet<(TextSpan Span, string Target)>();
                 foreach (var node in root.DescendantNodes().Where(node => node is NameSyntax or MemberAccessExpressionSyntax))
                 {
                     var target = model.GetSymbolInfo(node, cancellationToken).Symbol;
@@ -316,11 +322,24 @@ internal sealed partial class RoslynAnalysisService
                         INamedTypeSymbol namedType => namedType,
                         _ => target?.ContainingType
                     };
-                    var enclosing = model.GetEnclosingSymbol(node.SpanStart, cancellationToken);
-                    var source = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
+                    var source = GetArchitectureReferenceOwner(model, node, cancellationToken);
                     if (source is null || targetType is null ||
                         !targetType.Locations.Any(location => location.IsInSource) ||
                         SymbolEqualityComparer.Default.Equals(source, targetType))
+                    {
+                        continue;
+                    }
+
+                    // A qualified name or member access can share its binding with its rightmost name.
+                    var reference = node switch
+                    {
+                        QualifiedNameSyntax qualified => qualified.Right,
+                        AliasQualifiedNameSyntax alias => alias.Name,
+                        MemberAccessExpressionSyntax access => access.Name,
+                        _ => node
+                    };
+                    var targetId = SymbolResolver.GetStableId(targetType);
+                    if (!seenReferences.Add((reference.Span, targetId)))
                     {
                         continue;
                     }
@@ -337,16 +356,17 @@ internal sealed partial class RoslynAnalysisService
                             continue;
                         }
 
-                        var key = $"{rule.Name}|{SymbolResolver.GetStableId(source)}|{SymbolResolver.GetStableId(targetType)}";
+                        var key = $"{rule.Name}|{SymbolResolver.GetStableId(source)}|{targetId}";
                         if (!violations.TryGetValue(key, out var violation))
                         {
                             violation = new ArchitectureViolation(rule.Name, source, targetType, forbidden ? "forbidden" : "outside-allow-list", []);
                             violations[key] = violation;
                         }
 
+                        violation.ReferenceCount++;
                         if (violation.Examples.Count < 5)
                         {
-                            violation.Examples.Add(await CreatePositionAsync(document, node.GetLocation(), cancellationToken).ConfigureAwait(false));
+                            violation.Examples.Add(await CreatePositionAsync(document, reference.GetLocation(), cancellationToken).ConfigureAwait(false));
                         }
                     }
                 }
@@ -365,12 +385,26 @@ internal sealed partial class RoslynAnalysisService
                 violation.Reason,
                 source = await DescribeSymbolAsync(violation.Source, snapshot.Solution, cancellationToken).ConfigureAwait(false),
                 target = await DescribeSymbolAsync(violation.Target, snapshot.Solution, cancellationToken).ConfigureAwait(false),
-                referenceCount = violation.Examples.Count,
+                referenceCount = violation.ReferenceCount,
                 examples = violation.Examples
             });
         }
 
         return Wrap(new { rules, violations = results }, results.Count, ordered.Length > results.Count, snapshot);
+    }
+
+    private static INamedTypeSymbol? GetArchitectureReferenceOwner(
+        SemanticModel model, SyntaxNode node, CancellationToken cancellationToken)
+    {
+        // Type headers bind in the enclosing namespace or type, although the dependency belongs to the declared type.
+        var declaration = node.Ancestors().FirstOrDefault(ancestor => ancestor is BaseTypeDeclarationSyntax or DelegateDeclarationSyntax);
+        if (declaration is not null)
+        {
+            return model.GetDeclaredSymbol(declaration, cancellationToken) as INamedTypeSymbol;
+        }
+
+        var enclosing = model.GetEnclosingSymbol(node.SpanStart, cancellationToken);
+        return enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
     }
 
     /// <summary>
@@ -395,7 +429,12 @@ internal sealed partial class RoslynAnalysisService
         foreach (var frame in parsedFrames.Take(limit))
         {
             var rawSymbol = frame.Match.Groups["symbol"].Value.Trim();
-            var normalized = NormalizeStackSymbol(rawSymbol);
+            var localFunction = LocalFunctionStackPattern.Match(rawSymbol);
+            var localFunctionType = localFunction.Success ? NormalizeStackSymbol(localFunction.Groups["type"].Value) : null;
+            var localFunctionOwner = localFunction.Success ? localFunction.Groups["owner"].Value : null;
+            var normalized = localFunction.Success
+                ? $"{localFunctionType}.{localFunctionOwner}.{localFunction.Groups["method"].Value}{localFunction.Groups["signature"].Value}"
+                : NormalizeStackSymbol(rawSymbol);
             var file = frame.Match.Groups["file"];
             var line = frame.Match.Groups["line"];
             int? lineNumber = null;
@@ -428,15 +467,18 @@ internal sealed partial class RoslynAnalysisService
             }
 
             var lastDot = qualified.LastIndexOf('.');
-            var methodName = lastDot >= 0 ? qualified[(lastDot + 1)..] : qualified;
-            var typeName = lastDot >= 0 ? qualified[..lastDot].TrimEnd('.') : string.Empty;
-            // A generated frame's parameters belong to MoveNext or a closure, rather than its source method.
-            var parameters = openParen >= 0 && closeParen > openParen && !rawSymbol.Contains("+<", StringComparison.Ordinal)
+            var methodName = localFunction.Success ? localFunction.Groups["method"].Value :
+                lastDot >= 0 ? qualified[(lastDot + 1)..] : qualified;
+            var typeName = localFunctionType ?? (lastDot >= 0 ? qualified[..lastDot].TrimEnd('.') : string.Empty);
+            // Generated signatures can contain hidden capture parameters or describe MoveNext.
+            var parameters = openParen >= 0 && closeParen > openParen && !localFunction.Success &&
+                !rawSymbol.Contains("+<", StringComparison.Ordinal)
                 ? SplitStackParameters(normalized[(openParen + 1)..closeParen])
                 : null;
             var candidates = methods.Where(method =>
                     (method.Name.Equals(methodName, StringComparison.Ordinal) ||
                      method.MetadataName.TrimStart('.').Equals(methodName, StringComparison.Ordinal)) &&
+                    (localFunctionOwner is null || IsLocalFunctionOf(method, localFunctionOwner)) &&
                     (typeName.Length == 0 || method.ContainingType.Name.Equals(typeName, StringComparison.Ordinal) ||
                      method.ContainingType.ToDisplayString(StackDeclaringTypeFormat).Equals(typeName, StringComparison.Ordinal)) &&
                     (parameters is null || parameters.Count == method.Parameters.Length &&
@@ -890,6 +932,24 @@ internal sealed partial class RoslynAnalysisService
         return normalized.Replace('+', '.');
     }
 
+    private static bool IsLocalFunctionOf(IMethodSymbol method, string owner)
+    {
+        if (method.MethodKind != MethodKind.LocalFunction)
+        {
+            return false;
+        }
+
+        for (var containing = method.ContainingSymbol as IMethodSymbol; containing is not null; containing = containing.ContainingSymbol as IMethodSymbol)
+        {
+            if (containing.MetadataName.Equals(owner, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static async Task<IReadOnlyList<IMethodSymbol>> EnumerateSourceMethodsAsync(Solution solution, CancellationToken cancellationToken)
     {
         var results = new List<IMethodSymbol>();
@@ -1023,5 +1083,8 @@ internal sealed partial class RoslynAnalysisService
         INamedTypeSymbol Source,
         INamedTypeSymbol Target,
         string Reason,
-        List<SourcePosition> Examples);
+        List<SourcePosition> Examples)
+    {
+        public int ReferenceCount { get; set; }
+    }
 }

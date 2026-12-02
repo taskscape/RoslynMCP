@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using CSharpMcp.Analysis;
 using CSharpMcp.Infrastructure;
@@ -161,6 +162,131 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         Assert.Equal("rebound", binding.GetProperty("status").GetString());
         Assert.Single(result.GetProperty("changes").EnumerateArray());
         Assert.Equal(2, await RunPreviewAsync(result));
+    }
+
+    [Theory]
+    [InlineData("new Sample().Pick(1)")]
+    [InlineData("(new Sample() as Sample)?.Pick(1) ?? 0")]
+    public async Task SignaturePreviewDetectsRebindingFromAnExtensionToAnInstanceMethod(string call)
+    {
+        WriteSource("Program.cs", $$"""
+            namespace PreviewFixture;
+            public sealed class Sample
+            {
+                public int Pick(int value, bool mode) => 2;
+            }
+            public static class Extensions
+            {
+                public static int Pick(this Sample sample, int value) => 1;
+            }
+            public static class Program
+            {
+                public static int Run() => {{call}};
+            }
+            """);
+        WriteSource("Controls.cs", """
+            namespace PreviewFixture;
+            public static class OtherExtensions
+            {
+                public static int Pick<T>(this T value, int number) => 3;
+                public static int Control() => new object().Pick(1);
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Sample.Pick(System.Int32,System.Boolean)", signature: "(int value)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal("M:PreviewFixture.Extensions.Pick(PreviewFixture.Sample,System.Int32)", binding.GetProperty("originalTarget").GetString());
+        Assert.Equal("M:PreviewFixture.Sample.Pick(System.Int32)", binding.GetProperty("actualTarget").GetString());
+        Assert.Single(result.GetProperty("changes").EnumerateArray());
+        Assert.Single(result.GetProperty("documents").EnumerateArray());
+        Assert.Equal(2, await RunPreviewAsync(result));
+    }
+
+    [Fact]
+    public async Task SignaturePreviewPreservesStaticAndReducedExtensionReceivers()
+    {
+        WriteSource("Program.cs", """
+            namespace PreviewFixture;
+            public static class Extensions
+            {
+                public static int Pick(this string sample, int value) => 10 * sample.Length + value;
+            }
+            public static class Program
+            {
+                public static int Run() => Extensions.Pick("ab", 1) + "xyz".Pick(2);
+            }
+            """);
+
+        var result = await PreviewAsync("M:PreviewFixture.Extensions.Pick(System.String,System.Int32)",
+            signature: "(this string sample, int value, bool mode = false)");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.False(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Equal(0, conflicts.GetProperty("removedArgumentReviewCount").GetInt32());
+        Assert.Equal(53, await RunPreviewAsync(result));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreviewReportsPatternFailuresInAnUneditedTransitiveConsumer(bool signature)
+    {
+        const string projectStart = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>";
+        foreach (var name in new[] { "Library", "Bridge", "Consumer" })
+        {
+            Directory.CreateDirectory(Path.Combine(root, name));
+        }
+
+        WriteSource("Library/Library.csproj", projectStart + "</Project>");
+        WriteSource("Bridge/Bridge.csproj", projectStart + "<ItemGroup><ProjectReference Include=\"../Library/Library.csproj\" /></ItemGroup></Project>");
+        WriteSource("Consumer/Consumer.csproj", projectStart + "<ItemGroup><ProjectReference Include=\"../Bridge/Bridge.csproj\" /></ItemGroup></Project>");
+        WriteSource("Pattern.slnx", """
+            <Solution>
+              <Project Path="Library/Library.csproj" />
+              <Project Path="Bridge/Bridge.csproj" />
+              <Project Path="Consumer/Consumer.csproj" />
+            </Solution>
+            """);
+        WriteSource("Library/Sequence.cs", """
+            public sealed class Sequence { public Enumerator GetEnumerator() => new(); }
+            public sealed class Enumerator { public int Current => 0; public bool MoveNext() => false; }
+            """);
+        WriteSource("Bridge/Bridge.cs", "public static class Bridge { public static Sequence Create() => new(); }");
+        WriteSource("Consumer/Consumer.cs", "public class Consumer { public void Read() { foreach (var item in Bridge.Create()) { } } }");
+        WriteSource("NuGet.Config", "<configuration><packageSources><clear /></packageSources></configuration>");
+
+        var workspace = Path.Combine(root, "Pattern.slnx");
+        var restore = new ProcessStartInfo(MsBuildBootstrap.GetDotNetHostPath())
+        {
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            ArgumentList = { "restore", workspace, "--disable-build-servers", "-m:1", "-nr:false" }
+        };
+        using var restoreTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+        var (exitCode, output, error) = await RoslynAnalysisService.RunApiCompatProcessAsync(restore, restoreTimeout.Token);
+        Assert.True(exitCode == 0, output + Environment.NewLine + error);
+
+        var snapshot = await cache.GetSnapshotAsync(workspace, CancellationToken.None);
+        var consumer = Assert.Single(snapshot.Solution.Projects, project => project.Name == "Consumer");
+        Assert.DoesNotContain((await consumer.GetCompilationAsync())!.GetDiagnostics(), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+
+        var result = await PreviewAsync("M:Sequence.GetEnumerator", newName: signature ? null : "Enumerate",
+            signature: signature ? "(int required)" : null, workspacePath: workspace);
+
+        Assert.All(result.GetProperty("changes").EnumerateArray(), edit => Assert.Equal("Library", edit.GetProperty("project").GetString()));
+        Assert.Single(result.GetProperty("changes").EnumerateArray());
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Contains(conflicts.GetProperty("introducedDiagnostics").EnumerateArray(), diagnostic =>
+            diagnostic.GetProperty("Project").GetString() == "Consumer" &&
+            diagnostic.GetProperty("Severity").GetString() == "Error");
     }
 
     [Fact]

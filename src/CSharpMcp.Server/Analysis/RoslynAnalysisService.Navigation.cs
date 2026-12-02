@@ -418,36 +418,35 @@ internal sealed partial class RoslynAnalysisService
         var depthLimit = Math.Clamp(maxDepth, 1, 5);
         var resultLimit = BoundLimit(maxResults);
         var edges = new List<(INamedTypeSymbol From, INamedTypeSymbol To, string Relation, int Depth)>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { SymbolResolver.GetStableId(rootType) };
+        var symbolComparer = SymbolEqualityComparer.Default;
+        var edgeComparer = EqualityComparer<(INamedTypeSymbol From, INamedTypeSymbol To, string Relation)>.Create(
+            (left, right) => symbolComparer.Equals(left.From, right.From) &&
+                             symbolComparer.Equals(left.To, right.To) &&
+                             StringComparer.Ordinal.Equals(left.Relation, right.Relation),
+            edge => HashCode.Combine(symbolComparer.GetHashCode(edge.From), symbolComparer.GetHashCode(edge.To), edge.Relation));
+        var visitedEdges = new HashSet<(INamedTypeSymbol From, INamedTypeSymbol To, string Relation)>(edgeComparer);
+        var visited = new HashSet<INamedTypeSymbol>(symbolComparer) { rootType };
         var queue = new Queue<(INamedTypeSymbol Type, int Depth)>();
         queue.Enqueue((rootType, 0));
 
-        while (queue.Count > 0 && edges.Count < resultLimit)
+        // Look one distinct edge past the page to distinguish exact-limit results from truncation.
+        while (queue.Count > 0 && edges.Count <= resultLimit)
         {
             var (current, depth) = queue.Dequeue();
-            if (depth >= depthLimit)
-            {
-                continue;
-            }
-
+            var nextDepth = depth + 1;
             if (normalizedDirection is "ancestors" or "both")
             {
                 foreach (var ancestor in GetDirectAncestors(current, includeInterfaces))
                 {
-                    edges.Add((current, ancestor.Type, ancestor.Relation, depth + 1));
-                    if (visited.Add(SymbolResolver.GetStableId(ancestor.Type)))
-                    {
-                        queue.Enqueue((ancestor.Type, depth + 1));
-                    }
-
-                    if (edges.Count >= resultLimit)
+                    AddEdge(current, ancestor.Type, ancestor.Relation, ancestor.Type, nextDepth);
+                    if (edges.Count > resultLimit)
                     {
                         break;
                     }
                 }
             }
 
-            if (edges.Count >= resultLimit)
+            if (edges.Count > resultLimit)
             {
                 break;
             }
@@ -457,13 +456,8 @@ internal sealed partial class RoslynAnalysisService
                 var descendants = await GetDirectDescendantsAsync(current, snapshot.Solution, includeInterfaces, cancellationToken).ConfigureAwait(false);
                 foreach (var descendant in descendants)
                 {
-                    edges.Add((descendant.Type, current, descendant.Relation, depth + 1));
-                    if (visited.Add(SymbolResolver.GetStableId(descendant.Type)))
-                    {
-                        queue.Enqueue((descendant.Type, depth + 1));
-                    }
-
-                    if (edges.Count >= resultLimit)
+                    AddEdge(descendant.Type, current, descendant.Relation, descendant.Type, nextDepth);
+                    if (edges.Count > resultLimit)
                     {
                         break;
                     }
@@ -471,8 +465,8 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        var describedEdges = new List<object>(edges.Count);
-        foreach (var edge in edges)
+        var describedEdges = new List<object>(Math.Min(edges.Count, resultLimit));
+        foreach (var edge in edges.Take(resultLimit))
         {
             describedEdges.Add(new
             {
@@ -491,7 +485,20 @@ internal sealed partial class RoslynAnalysisService
             includeInterfaces,
             edges = describedEdges
         };
-        return Wrap(data, describedEdges.Count, queue.Count > 0 || edges.Count >= resultLimit, snapshot);
+        return Wrap(data, describedEdges.Count, edges.Count > resultLimit, snapshot);
+
+        void AddEdge(INamedTypeSymbol from, INamedTypeSymbol to, string relation, INamedTypeSymbol neighbor, int depth)
+        {
+            if (visitedEdges.Add((from, to, relation)))
+            {
+                edges.Add((from, to, relation, depth));
+            }
+
+            if (depth < depthLimit && visited.Add(neighbor))
+            {
+                queue.Enqueue((neighbor, depth));
+            }
+        }
     }
 
     private static Document FindDocument(IEnumerable<Project> projects, string documentPath)
@@ -733,9 +740,6 @@ internal sealed partial class RoslynAnalysisService
             results.AddRange(derivedTypes.Select(derived => (derived, "base-type")));
         }
 
-        return results
-            .GroupBy(item => SymbolResolver.GetStableId(item.Type), StringComparer.Ordinal)
-            .Select(group => group.First())
-            .ToArray();
+        return results;
     }
 }

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.IO.Compression;
 using System.Security;
 using System.Text.Json;
 using CSharpMcp.Infrastructure;
@@ -485,6 +487,198 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         var updated = await cache.GetSnapshotAsync(app, timeout.Token);
         Assert.NotSame(original, updated);
         Assert.NotNull((await GetCompilationAsync(updated, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AddingFilesMatchedByExternalImportGlobsRefreshesEvaluation(bool existingMatch)
+    {
+        var shared = Path.Combine(root, "Shared");
+        if (existingMatch)
+        {
+            Directory.CreateDirectory(shared);
+            File.WriteAllText(Path.Combine(shared, "001.Base.props"), "<Project />");
+        }
+
+        var app = CreateProject("App", """
+            #if FEATURE
+            public sealed class ConditionalFeature { }
+            #endif
+            """, """
+            <PropertyGroup><SharedImports>$(MSBuildProjectDirectory)/../Shared</SharedImports></PropertyGroup>
+            <Import Project="$(SharedImports)/*.props" />
+            """);
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        var original = initial.IsInvalidated ? await cache.GetSnapshotAsync(app, timeout.Token) : initial.Snapshot;
+        Assert.Null((await GetCompilationAsync(original, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+
+        File.WriteAllText(Path.Combine(root, "Unrelated.props"), "<Project />");
+        await Task.Delay(200, timeout.Token);
+        Assert.Same(original, await cache.GetSnapshotAsync(app, timeout.Token));
+
+        Directory.CreateDirectory(shared);
+        File.WriteAllText(Path.Combine(shared, "002.Flags.props"),
+            "<Project><PropertyGroup><DefineConstants>FEATURE</DefineConstants></PropertyGroup></Project>");
+        var updated = await WaitForFreshSnapshotAsync(cache, app, original, timeout.Token);
+        Assert.NotNull((await GetCompilationAsync(updated, "App", timeout.Token)).GetTypeByMetadataName("ConditionalFeature"));
+    }
+
+    [Fact]
+    public async Task AddingGlobbedAdditionalFilesRefreshesSourceGeneratorInputs()
+    {
+        var generatorPath = Path.Combine(root, "AdditionalFileGenerator.dll");
+        var runtimeAssembly = Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll");
+        var generator = CSharpCompilation.Create("AdditionalFileGenerator",
+            [CSharpSyntaxTree.ParseText("""
+                using Microsoft.CodeAnalysis;
+
+                [Generator]
+                public sealed class AdditionalFileGenerator : ISourceGenerator
+                {
+                    public void Initialize(GeneratorInitializationContext context) { }
+
+                    public void Execute(GeneratorExecutionContext context)
+                    {
+                        foreach (var file in context.AdditionalFiles)
+                        {
+                            var name = file.GetText(context.CancellationToken).ToString().Trim();
+                            context.AddSource(name + ".g.cs", "public sealed class " + name + " { }");
+                        }
+                    }
+                }
+                """)],
+            new[] { typeof(object).Assembly.Location, runtimeAssembly, typeof(ISourceGenerator).Assembly.Location,
+                    typeof(System.Collections.Immutable.ImmutableArray<>).Assembly.Location }
+                .Select(path => MetadataReference.CreateFromFile(path)),
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var emitted = generator.Emit(generatorPath);
+        Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+
+        var app = CreateProject("App", "public sealed class Consumer { public Later Value { get; set; } = new(); }",
+            $"""
+             <ItemGroup>
+               <Analyzer Include="{SecurityElement.Escape(generatorPath)}" />
+               <AdditionalFiles Include="Definitions/*.txt" />
+             </ItemGroup>
+             """);
+        var definitions = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(app)!, "Definitions")).FullName;
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        var original = initial.IsInvalidated ? await cache.GetSnapshotAsync(app, timeout.Token) : initial.Snapshot;
+        var originalCompilation = await GetCompilationAsync(original, "App", timeout.Token);
+        Assert.Contains(originalCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Id == "CS0246");
+
+        File.WriteAllText(Path.Combine(definitions, "Unrelated.md"), "Notes");
+        await Task.Delay(200, timeout.Token);
+        Assert.Same(original, await cache.GetSnapshotAsync(app, timeout.Token));
+
+        File.WriteAllText(Path.Combine(definitions, "Later.txt"), "Later");
+        var updated = await WaitForFreshSnapshotAsync(cache, app, original, timeout.Token);
+        var updatedCompilation = await GetCompilationAsync(updated, "App", timeout.Token);
+        Assert.NotNull(updatedCompilation.GetTypeByMetadataName("Later"));
+        Assert.DoesNotContain(updatedCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
+    }
+
+    [Fact]
+    public async Task RestoringPackagesIntoRedirectedAssetsDirectoryRefreshesReferences()
+    {
+        const string packageName = "RestoreFixture";
+        var feed = Directory.CreateDirectory(Path.Combine(root, "Feed")).FullName;
+        var packages = Path.Combine(root, "Packages");
+        var intermediate = Path.Combine(root, "Intermediate");
+        var app = CreateProject("App", "public sealed class Consumer { public Fixture.Feature Value { get; set; } = new(); }",
+            $"""<ItemGroup><PackageReference Include="{packageName}" Version="1.*" /></ItemGroup>""");
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(app)!, "Directory.Build.props"), """
+            <Project>
+              <PropertyGroup><BaseIntermediateOutputPath>../Intermediate/</BaseIntermediateOutputPath></PropertyGroup>
+            </Project>
+            """);
+        var library = CreateProject("Library", "public sealed class Library { }");
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var librarySnapshot = await cache.GetSnapshotAsync(library, timeout.Token);
+        var libraryCompilation = await GetCompilationAsync(librarySnapshot, "Library", timeout.Token);
+
+        void WritePackage(string version, string type)
+        {
+            var compilation = CSharpCompilation.Create(packageName,
+                [CSharpSyntaxTree.ParseText($"namespace Fixture; public sealed class {type} {{ }}")],
+                libraryCompilation.References,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var archive = ZipFile.Open(Path.Combine(feed, $"{packageName}.{version}.nupkg"), ZipArchiveMode.Create);
+            using (var specification = new StreamWriter(archive.CreateEntry(packageName + ".nuspec").Open()))
+            {
+                specification.Write($"""
+                    <?xml version="1.0"?>
+                    <package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">
+                      <metadata><id>{packageName}</id><version>{version}</version><authors>Test</authors><description>Local test package</description></metadata>
+                    </package>
+                    """);
+            }
+
+            using var assembly = new MemoryStream();
+            var emitted = compilation.Emit(assembly, cancellationToken: timeout.Token);
+            Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+            using var destination = archive.CreateEntry($"lib/net10.0/{packageName}.dll").Open();
+            assembly.Position = 0;
+            assembly.CopyTo(destination);
+        }
+
+        async Task RestoreAsync(string version)
+        {
+            var startInfo = new ProcessStartInfo(MsBuildBootstrap.GetDotNetHostPath())
+            {
+                WorkingDirectory = Path.GetDirectoryName(app)!,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var argument in new[] { "restore", app, "--source", feed, "--packages", packages, "--force-evaluate" })
+            {
+                startInfo.ArgumentList.Add(argument);
+            }
+
+            using var process = Process.Start(startInfo)!;
+            var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            var errors = process.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+                Assert.True(process.ExitCode == 0, (await output) + (await errors));
+            }
+            finally
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+
+            using var assets = JsonDocument.Parse(File.ReadAllText(Path.Combine(intermediate, "project.assets.json")));
+            Assert.True(assets.RootElement.GetProperty("libraries").TryGetProperty($"{packageName}/{version}", out _));
+        }
+
+        WritePackage("1.0.0", "Earlier");
+        await RestoreAsync("1.0.0");
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        var original = initial.IsInvalidated ? await cache.GetSnapshotAsync(app, timeout.Token) : initial.Snapshot;
+        var originalCompilation = await GetCompilationAsync(original, "App", timeout.Token);
+        Assert.Contains(originalCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Id == "CS0234");
+        var imports = new[] { "App.csproj.nuget.g.props", "App.csproj.nuget.g.targets" }
+            .Select(name => Path.Combine(intermediate, name))
+            .ToDictionary(path => path, InputFileStamp.Read);
+
+        WritePackage("1.1.0", "Feature");
+        await RestoreAsync("1.1.0");
+        Assert.All(imports, import => Assert.Equal(import.Value, InputFileStamp.Read(import.Key)));
+        var updated = await cache.GetSnapshotAsync(app, timeout.Token);
+        Assert.NotSame(original, updated);
+        var updatedCompilation = await GetCompilationAsync(updated, "App", timeout.Token);
+        Assert.DoesNotContain(updatedCompilation.GetDiagnostics(timeout.Token), diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
     }
 
     [Fact]

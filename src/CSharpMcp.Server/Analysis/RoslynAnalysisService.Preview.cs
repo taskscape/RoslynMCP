@@ -116,7 +116,7 @@ internal sealed partial class RoslynAnalysisService
             .Where(move => !page.LinkedFileConflicts.Any(conflict =>
                 PhysicalFilePathComparer.Equals(conflict.File, Path.GetFullPath(move.OldFile))))
             .ToArray();
-        var affectedProjectIds = changedDocumentIds.Select(id => id.ProjectId).ToHashSet();
+        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, changedDocumentIds);
 
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
@@ -290,10 +290,6 @@ internal sealed partial class RoslynAnalysisService
             .Append(method)
             .Distinct<IMethodSymbol>(SymbolEqualityComparer.Default)
             .ToArray();
-        var retainedParameters = newParameterList.Parameters
-            .Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword))
-            .Select(parameter => parameter.Identifier.ValueText)
-            .ToHashSet(StringComparer.Ordinal);
         var changesByDocument = new Dictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>>();
         var unsupportedDeclarations = new List<(Document Document, Location Location)>();
 
@@ -355,7 +351,7 @@ internal sealed partial class RoslynAnalysisService
                 var node = root?.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
                 var span = reference.Location.SourceSpan;
                 if (node is null || model is null ||
-                    FindSignatureCallSite(node, span, model, trackedMethods, relatedMethods.Length, retainedParameters,
+                    FindSignatureCallSite(node, span, model, trackedMethods, relatedMethods.Length, newParameterList,
                         cancellationToken) is not { } callSite)
                 {
                     if (rewritesReferences && node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().Any(invocation =>
@@ -383,6 +379,12 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
+        if (changesByDocument.Count > 0)
+        {
+            await TrackSignatureExtensionCallsAsync(snapshot.Solution, relatedMethods, changesByDocument, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var changedSolution = snapshot.Solution;
         foreach (var (documentId, replacements) in changesByDocument)
         {
@@ -407,9 +409,11 @@ internal sealed partial class RoslynAnalysisService
 
         var bindingChanges = await FindSignatureBindingChangesAsync(changedSolution, changesByDocument,
             cancellationToken).ConfigureAwait(false);
-        var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changesByDocument.Keys, pageOffset,
+        var editedDocuments = changesByDocument.Where(entry => entry.Value.Values.Any(edit => edit.CallSite?.Rewrite != false))
+            .Select(entry => entry.Key).ToArray();
+        var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, editedDocuments, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
-        var affectedProjectIds = changesByDocument.Keys.Select(id => id.ProjectId).ToHashSet();
+        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, editedDocuments);
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
             affectedProjectIds,
@@ -453,7 +457,7 @@ internal sealed partial class RoslynAnalysisService
             bindingReviewLocations.Add(new
             {
                 location,
-                originalTarget = SymbolResolver.GetStableId(trackedMethods[change.MethodIndex]),
+                originalTarget = SymbolResolver.GetStableId((change.OriginalTarget.ReducedFrom ?? change.OriginalTarget).OriginalDefinition),
                 actualTarget = change.ActualTarget is { } actual ? SymbolResolver.GetStableId(actual.OriginalDefinition) : null,
                 originalTypeArguments = FormatSignatureTypeArguments(change.OriginalTarget),
                 actualTypeArguments = change.ActualTarget is { } target ? FormatSignatureTypeArguments(target) : [],
@@ -516,6 +520,66 @@ internal sealed partial class RoslynAnalysisService
         }, page.Changes.Count, page.Truncated, snapshot);
     }
 
+    private static HashSet<ProjectId> GetPreviewAffectedProjects(Solution solution, IEnumerable<DocumentId> changedDocuments)
+    {
+        var projects = changedDocuments.Select(id => id.ProjectId).Distinct().ToArray();
+        var dependencyGraph = solution.GetProjectDependencyGraph();
+        return projects.Concat(projects.SelectMany(dependencyGraph.GetProjectsThatTransitivelyDependOnThisProject)).ToHashSet();
+    }
+
+    private static async Task TrackSignatureExtensionCallsAsync(
+        Solution solution,
+        IReadOnlyList<IMethodSymbol> relatedMethods,
+        Dictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>> changesByDocument,
+        CancellationToken cancellationToken)
+    {
+        var names = relatedMethods.Where(method => method.MethodKind == MethodKind.Ordinary)
+            .Select(method => method.Name).ToHashSet(StringComparer.Ordinal);
+        if (names.Count == 0)
+        {
+            return;
+        }
+
+        var projects = GetPreviewAffectedProjects(solution, changesByDocument.Keys);
+        foreach (var project in solution.Projects.Where(project => projects.Contains(project.Id) && project.Language == LanguageNames.CSharp))
+        {
+            foreach (var document in project.Documents)
+            {
+                var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+                if (root is null)
+                {
+                    continue;
+                }
+
+                SemanticModel? model = null;
+                foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var name = invocation.Expression switch
+                    {
+                        MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
+                        MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText,
+                        _ => string.Empty
+                    };
+                    if (!names.Contains(name))
+                    {
+                        continue;
+                    }
+
+                    model ??= await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+                    if (model?.GetSymbolInfo(invocation, cancellationToken).Symbol is IMethodSymbol { ReducedFrom: not null } &&
+                        GetSignatureOperation(model, invocation, cancellationToken).Method is { } extension)
+                    {
+                        // Existing edits take precedence. An extension outside the edited declarations must keep its original target.
+                        var span = invocation.ArgumentList.Span;
+                        var callSite = new SignatureCallSite(span, -1, extension, false, true, [], []);
+                        AddSignatureChange(changesByDocument, document.Id, span, new SignatureEdit(callSite.MethodIndex, callSite));
+                    }
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Parses a caller-supplied parameter list without accepting a method body or unrelated syntax.
     /// </summary>
@@ -549,7 +613,7 @@ internal sealed partial class RoslynAnalysisService
         SemanticModel model,
         IMethodSymbol[] trackedMethods,
         int editedMethodCount,
-        IReadOnlySet<string> retainedParameters,
+        ParameterListSyntax newParameterList,
         CancellationToken cancellationToken)
     {
         var call = node.AncestorsAndSelf().FirstOrDefault(candidate =>
@@ -583,9 +647,13 @@ internal sealed partial class RoslynAnalysisService
         if (methodIndex >= editedMethodCount)
         {
             // Existing calls to other applicable declarations can also change target.
-            return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, false, [], []);
+            return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, false, false, [], []);
         }
 
+        var isReducedExtension = model.GetSymbolInfo(call, cancellationToken).Symbol is IMethodSymbol { ReducedFrom: not null };
+        var retainedParameters = GetSignatureParameters(newParameterList, isReducedExtension)
+            .Select(parameter => parameter.Identifier.ValueText)
+            .ToHashSet(StringComparer.Ordinal);
         var explicitArguments = boundArguments
             .Where(argument => argument.ArgumentKind == ArgumentKind.Explicit && argument.Syntax is ArgumentSyntax)
             .ToDictionary(argument => argument.Syntax.Span);
@@ -622,8 +690,11 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, true, bindings, removedArguments);
+        return new SignatureCallSite(argumentList.Span, methodIndex, calledMethod, true, isReducedExtension, bindings, removedArguments);
     }
+
+    private static IEnumerable<ParameterSyntax> GetSignatureParameters(ParameterListSyntax parameters, bool isReducedExtension) =>
+        parameters.Parameters.Where(parameter => !isReducedExtension || !parameter.Modifiers.Any(SyntaxKind.ThisKeyword));
 
     private static IEnumerable<IMethodSymbol> GetSignatureLookupCandidates(IMethodSymbol method)
     {
@@ -691,8 +762,7 @@ internal sealed partial class RoslynAnalysisService
         SignatureCallSite callSite,
         ParameterListSyntax newParameterList)
     {
-        var parameters = newParameterList.Parameters
-            .Where(parameter => !parameter.Modifiers.Any(SyntaxKind.ThisKeyword))
+        var parameters = GetSignatureParameters(newParameterList, callSite.IsReducedExtension)
             .ToDictionary(parameter => parameter.Identifier.ValueText, StringComparer.Ordinal);
         var supplied = new HashSet<string>(StringComparer.Ordinal);
         var arguments = argumentList.Arguments;
@@ -1542,6 +1612,7 @@ internal sealed partial class RoslynAnalysisService
         int MethodIndex,
         IMethodSymbol OriginalTarget,
         bool Rewrite,
+        bool IsReducedExtension,
         IReadOnlyList<SignatureArgumentBinding> Bindings,
         IReadOnlyList<TextSpan> RemovedArgumentsRequiringReview);
 

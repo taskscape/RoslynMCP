@@ -790,6 +790,224 @@ public sealed class RoslynToolReliabilityTests : IDisposable
             frame.GetProperty("symbol").GetProperty("declarations")[0].GetProperty("line").GetInt32()));
     }
 
+    [Fact]
+    public async Task ArchitectureRulesAttributeBaseListsToTheDeclaredType()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Boundary
+            {
+                public class Forbidden { }
+                public interface IForbidden { }
+            }
+            namespace HeaderOnly
+            {
+                public class OnlyChild : Boundary.Forbidden { }
+                public class Outer
+                {
+                    public class Nested : Boundary.IForbidden { }
+                }
+            }
+            """);
+
+        var response = Serialize(await analysis.CheckArchitectureRulesAsync(project,
+            [new ArchitectureRuleInput("separate", "HeaderOnly", ["Boundary"], null)], null, 20, CancellationToken.None));
+        var violations = response.GetProperty("data").GetProperty("violations").EnumerateArray().ToArray();
+        Assert.Equal(2, violations.Length);
+        Assert.Contains(violations, violation =>
+            violation.GetProperty("source").GetProperty("id").GetString() == "T:HeaderOnly.OnlyChild" &&
+            violation.GetProperty("target").GetProperty("id").GetString() == "T:Boundary.Forbidden");
+        Assert.Contains(violations, violation =>
+            violation.GetProperty("source").GetProperty("id").GetString() == "T:HeaderOnly.Outer.Nested" &&
+            violation.GetProperty("target").GetProperty("id").GetString() == "T:Boundary.IForbidden");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    public async Task ArchitectureRulesCountQualifiedNamesOnceAndCapOnlyTheExamples(int referenceCount)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var fields = string.Join(Environment.NewLine, Enumerable.Range(0, referenceCount)
+            .Select(index => $"    public Boundary.Forbidden Field{index} = null!;"));
+        Write("Subject.cs", $$"""
+            namespace Boundary { public class Forbidden { } }
+            namespace Caller
+            {
+                public class Consumer
+                {
+            {{fields}}
+                }
+            }
+            """);
+
+        var response = Serialize(await analysis.CheckArchitectureRulesAsync(project,
+            [new ArchitectureRuleInput("separate", "Caller", ["Boundary"], null)], null, 20, CancellationToken.None));
+        var violation = Assert.Single(response.GetProperty("data").GetProperty("violations").EnumerateArray());
+        Assert.Equal(referenceCount, violation.GetProperty("referenceCount").GetInt32());
+        var exampleLines = violation.GetProperty("examples").EnumerateArray().Select(example => example.GetProperty("line").GetInt32());
+        Assert.Equal(Enumerable.Range(6, Math.Min(referenceCount, 5)), exampleLines);
+    }
+
+    [Fact]
+    public async Task DependencyInjectionMapUsesBoundParameterRolesAndActualFactoryReturns()
+    {
+        var abstractions = System.Security.SecurityElement.Escape(typeof(Microsoft.Extensions.DependencyInjection.IServiceCollection).Assembly.Location);
+        var project = Write("Fixture.csproj", $$"""
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup>
+                <Reference Include="Microsoft.Extensions.DependencyInjection.Abstractions">
+                  <HintPath>{{abstractions}}</HintPath>
+                </Reference>
+              </ItemGroup>
+            </Project>
+            """);
+        Write("Subject.cs", """
+            using Microsoft.Extensions.DependencyInjection;
+
+            namespace Fixture;
+            public interface IService { }
+            public class Implementation : IService { }
+            public class Alternative : IService { }
+            public static class Setup
+            {
+                public static void Register(IServiceCollection services, bool useAlternative)
+                {
+                    services.AddSingleton(implementationType: typeof(Implementation), serviceType: typeof(IService));
+                    services.AddScoped(typeof(IService), _ => new Implementation());
+                    services.AddTransient<IService>(_ =>
+                    {
+                        if (useAlternative) { return new Implementation(); }
+                        return new Implementation();
+                    });
+                    services.AddTransient<IService>(_ =>
+                    {
+                        if (useAlternative) { return new Alternative(); }
+                        return new Implementation();
+                    });
+                }
+            }
+            """);
+
+        var response = Serialize(await analysis.GetDependencyInjectionMapAsync(project,
+            projectName: null, "T:Fixture.IService", lifetimes: null, 20, CancellationToken.None));
+        var registrations = response.GetProperty("data").GetProperty("registrations").EnumerateArray().ToArray();
+        Assert.Equal(4, registrations.Length);
+        Assert.All(registrations, registration =>
+        {
+            Assert.Equal("T:Fixture.IService", registration.GetProperty("service").GetProperty("id").GetString());
+            Assert.Equal("compiler-bound-framework", registration.GetProperty("confidence").GetString());
+        });
+        Assert.Equal(new[] { "singleton", "scoped", "transient", "transient" },
+            registrations.Select(registration => registration.GetProperty("lifetime").GetString()));
+        Assert.Equal(new[] { "typeof-pair", "typeof-factory", "single-generic-factory", "single-generic-factory" },
+            registrations.Select(registration => registration.GetProperty("shape").GetString()));
+        Assert.All(registrations.Take(3), registration =>
+            Assert.Equal("T:Fixture.Implementation", registration.GetProperty("implementation").GetProperty("id").GetString()));
+        Assert.True(!registrations[3].TryGetProperty("implementation", out var unknown) || unknown.ValueKind == JsonValueKind.Null);
+        Assert.All(registrations.Skip(1), registration => Assert.Contains("=>", registration.GetProperty("factoryExpression").GetString()!));
+    }
+
+    [Fact]
+    public async Task StackFramesResolveLocalFunctionsByOwnerAndSourceLine()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var source = Write("Subject.cs", """
+            using System;
+            using System.Threading.Tasks;
+
+            namespace Fixture;
+            public class Subject
+            {
+                public void Local() { }
+                public void Other()
+                {
+                    static void Local() => throw new InvalidOperationException("other");
+                    Local();
+                }
+                public void Main()
+                {
+                    static void Local() => throw new InvalidOperationException("synchronous");
+                    Local();
+                }
+                public async Task UseCapture(int value)
+                {
+                    async Task LocalAsync()
+                    {
+                        await Task.Yield();
+                        throw new InvalidOperationException(value.ToString()); // int overload
+                    }
+                    await LocalAsync();
+                }
+                public async Task UseCapture(string value)
+                {
+                    async Task LocalAsync()
+                    {
+                        await Task.Yield();
+                        throw new InvalidOperationException(value); // string overload
+                    }
+                    await LocalAsync();
+                }
+            }
+            """);
+        var syncLine = FindPosition(source, "\"synchronous\"").Line;
+        var asyncLine = FindPosition(source, "// string overload").Line;
+        var trace = $"""
+            at Fixture.Subject.<Main>g__Local|2_0()
+            at Fixture.Subject.<>c__DisplayClass4_0.<<UseCapture>g__LocalAsync|0>d.MoveNext() in {source}:line {asyncLine}
+            """;
+
+        var response = Serialize(await analysis.ResolveStackTraceAsync(project, trace, 3, CancellationToken.None));
+        var frames = response.GetProperty("data").GetProperty("frames").EnumerateArray().ToArray();
+        Assert.Equal(2, frames.Length);
+        Assert.All(frames, frame => Assert.Equal("resolved", frame.GetProperty("status").GetString()));
+        Assert.Equal("Fixture.Subject.Main.Local()", frames[0].GetProperty("normalized").GetString());
+        Assert.Equal(syncLine, frames[0].GetProperty("symbol").GetProperty("declarations")[0].GetProperty("line").GetInt32());
+        Assert.Equal("Fixture.Subject.UseCapture.LocalAsync()", frames[1].GetProperty("normalized").GetString());
+        Assert.Equal(asyncLine - 3, frames[1].GetProperty("symbol").GetProperty("declarations")[0].GetProperty("line").GetInt32());
+    }
+
+    [Fact]
+    public async Task InheritanceGraphBoundsDistinctEdgesAndReportsExactTruncation()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Subject.cs", """
+            namespace Fixture;
+            public class Base { }
+            public class Derived : Base { }
+            public class MoreDerived : Derived { }
+            public class Sibling : Base { }
+            """);
+
+        async Task<(JsonElement[] Edges, bool Truncated)> GetGraphAsync(int depth, int maxResults)
+        {
+            var response = Serialize(await analysis.GetInheritanceGraphAsync(project, "T:Fixture.Derived", null,
+                "both", depth, true, maxResults, CancellationToken.None));
+            return (response.GetProperty("data").GetProperty("edges").EnumerateArray().ToArray(),
+                response.GetProperty("truncated").GetBoolean());
+        }
+
+        var (edges, truncated) = await GetGraphAsync(depth: 2, maxResults: 4);
+        Assert.False(truncated);
+        var relationships = edges.Select(edge => (
+            From: edge.GetProperty("from").GetProperty("id").GetString(),
+            To: edge.GetProperty("to").GetProperty("id").GetString(),
+            Depth: edge.GetProperty("depth").GetInt32())).ToArray();
+        Assert.Equal(4, relationships.Length);
+        Assert.Contains(("T:Fixture.Derived", "T:Fixture.Base", 1), relationships);
+        Assert.Contains(("T:Fixture.MoreDerived", "T:Fixture.Derived", 1), relationships);
+        Assert.Contains(("T:Fixture.Base", "T:System.Object", 2), relationships);
+        Assert.Contains(("T:Fixture.Sibling", "T:Fixture.Base", 2), relationships);
+
+        var exact = await GetGraphAsync(depth: 1, maxResults: 2);
+        Assert.Equal(2, exact.Edges.Length);
+        Assert.False(exact.Truncated);
+        var limited = await GetGraphAsync(depth: 1, maxResults: 1);
+        Assert.Single(limited.Edges);
+        Assert.True(limited.Truncated);
+    }
+
     private static (int Line, int Column) FindPosition(string path, string marker)
     {
         var lines = File.ReadAllLines(path);

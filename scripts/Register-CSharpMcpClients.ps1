@@ -50,48 +50,6 @@ if ([string]::IsNullOrWhiteSpace($RecoveryPath))
 $RecoveryPath = [System.IO.Path]::GetFullPath($RecoveryPath)
 if ($RecoveryPath -ieq $resolvedStatePath) { throw 'Registration state and uninstall recovery state must use separate files.' }
 
-$previousState = $null
-$clientRegistrations = [ordered]@{}
-if (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf)
-{
-    # Do not destroy ownership evidence if the previous state cannot be read.
-    $previousState = Get-Content -LiteralPath $resolvedStatePath -Raw | ConvertFrom-Json
-    if ([string]::Equals([string] $previousState.ServerPath, $resolvedServerPath, [StringComparison]::OrdinalIgnoreCase))
-    {
-        foreach ($registration in $previousState.Registrations)
-        {
-            if ($registration.Client -in @('Codex', 'Claude'))
-            {
-                $clientRegistrations[$registration.Client] = $registration
-            }
-        }
-    }
-}
-$recoveryState = $null
-$recoverableRegistrations = [ordered]@{}
-if ([System.IO.File]::Exists($RecoveryPath))
-{
-    try { $recoveryState = Get-Content -LiteralPath $RecoveryPath -Raw | ConvertFrom-Json }
-    catch { Write-Warning "Could not read the previous uninstall recovery record at '$RecoveryPath': $($_.Exception.Message)" }
-}
-if ($null -ne $recoveryState -and $recoveryState.PSObject.Properties['ServerPath'] -and
-    $recoveryState.PSObject.Properties['Registrations'] -and [string] $recoveryState.ServerPath -ieq $resolvedServerPath)
-{
-    foreach ($registration in $recoveryState.Registrations)
-    {
-        if ($registration.Client -in @('Codex', 'Claude') -and
-            ([bool] $registration.InstalledByInstaller -or (Test-PendingClientRegistration -Registration $registration)))
-        {
-            $recoverableRegistrations[$registration.Client] = $registration
-            $previousRegistration = $clientRegistrations[$registration.Client]
-            if ($null -eq $previousRegistration -or
-                (-not $previousRegistration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $previousRegistration)))
-            {
-                $clientRegistrations[$registration.Client] = $registration
-            }
-        }
-    }
-}
 $diagnostics = [System.Collections.Generic.List[object]]::new()
 $results = [System.Collections.Generic.List[object]]::new()
 $registrationCmdlet = $PSCmdlet
@@ -437,38 +395,89 @@ if ($RestoreApiCompat)
     }
 }
 
-if ($Client -in @('Codex', 'Both'))
+$registrationLock = Enter-ClientRegistrationLock
+try
 {
-    $clientRegistrations['Codex'] = Register-Client -ClientName Codex
-}
-
-if ($Client -in @('Claude', 'Both'))
-{
-    $clientRegistrations['Claude'] = Register-Client -ClientName Claude
-}
-
-if ($registrationCmdlet.ShouldProcess($resolvedStatePath, 'Write MCP client registration state'))
-{
-    Save-RegistrationState -AppendHistory
-
-    $hasRecoveredRegistration = $false
-    foreach ($name in @($recoverableRegistrations.Keys))
+    $clientRegistrations = [ordered]@{}
+    if (Test-Path -LiteralPath $resolvedStatePath -PathType Leaf)
     {
-        if ($Client -in @('Both', $name) -and $clientRegistrations[$name].Status -in @('already-configured', 'registered'))
+        # Do not destroy ownership evidence if the previous state cannot be read.
+        $previousState = Get-Content -LiteralPath $resolvedStatePath -Raw | ConvertFrom-Json
+        if ([string] $previousState.ServerPath -ieq $resolvedServerPath)
         {
-            $recoverableRegistrations.Remove($name)
-            $hasRecoveredRegistration = $true
+            foreach ($registration in $previousState.Registrations)
+            {
+                if ($registration.Client -in @('Codex', 'Claude'))
+                {
+                    $clientRegistrations[$registration.Client] = $registration
+                }
+            }
         }
     }
-    if ($hasRecoveredRegistration)
+
+    $recoveryState = $null
+    $recoverableRegistrations = [ordered]@{}
+    if ([System.IO.File]::Exists($RecoveryPath))
     {
-        if ($recoverableRegistrations.Count -eq 0) { [System.IO.File]::Delete($RecoveryPath) }
-        else
+        try { $recoveryState = Get-Content -LiteralPath $RecoveryPath -Raw | ConvertFrom-Json }
+        catch { Write-Warning "Could not read the previous uninstall recovery record at '$RecoveryPath': $($_.Exception.Message)" }
+    }
+    if ($null -ne $recoveryState -and $recoveryState.PSObject.Properties['ServerPath'] -and
+        $recoveryState.PSObject.Properties['Registrations'] -and [string] $recoveryState.ServerPath -ieq $resolvedServerPath)
+    {
+        foreach ($registration in $recoveryState.Registrations)
         {
-            $recoveryState.Registrations = @($recoverableRegistrations.Values)
-            Write-RegistrationJson -Path $RecoveryPath -State $recoveryState
+            if ($registration.Client -in @('Codex', 'Claude') -and
+                ([bool] $registration.InstalledByInstaller -or (Test-PendingClientRegistration -Registration $registration)))
+            {
+                $recoverableRegistrations[$registration.Client] = $registration
+                $previousRegistration = $clientRegistrations[$registration.Client]
+                if ($null -eq $previousRegistration -or
+                    (-not $previousRegistration.InstalledByInstaller -and -not (Test-PendingClientRegistration -Registration $previousRegistration)))
+                {
+                    $clientRegistrations[$registration.Client] = $registration
+                }
+            }
         }
     }
+
+    if ($Client -in @('Codex', 'Both'))
+    {
+        $clientRegistrations['Codex'] = Register-Client -ClientName Codex
+    }
+
+    if ($Client -in @('Claude', 'Both'))
+    {
+        $clientRegistrations['Claude'] = Register-Client -ClientName Claude
+    }
+
+    if ($registrationCmdlet.ShouldProcess($resolvedStatePath, 'Write MCP client registration state'))
+    {
+        Save-RegistrationState -AppendHistory
+
+        $hasRecoveredRegistration = $false
+        foreach ($name in @($recoverableRegistrations.Keys))
+        {
+            if ($Client -in @('Both', $name) -and $clientRegistrations[$name].Status -in @('already-configured', 'registered'))
+            {
+                $recoverableRegistrations.Remove($name)
+                $hasRecoveredRegistration = $true
+            }
+        }
+        if ($hasRecoveredRegistration)
+        {
+            if ($recoverableRegistrations.Count -eq 0) { [System.IO.File]::Delete($RecoveryPath) }
+            else
+            {
+                $recoveryState.Registrations = @($recoverableRegistrations.Values)
+                Write-RegistrationJson -Path $RecoveryPath -State $recoveryState
+            }
+        }
+    }
+}
+finally
+{
+    Exit-ClientRegistrationLock -Mutex $registrationLock
 }
 
 foreach ($result in @($results.ToArray()) + @($clientRegistrations.Values))

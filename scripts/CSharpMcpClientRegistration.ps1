@@ -7,6 +7,44 @@ function Find-ClientCommand
         Select-Object -First 1
 }
 
+function Enter-ClientRegistrationLock
+{
+    # Each client has one user-level csharp_roslyn entry. The lock also covers
+    # retries against a recovery file and works across Windows user sessions.
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $userSid = $identity.User.Value }
+    finally { $identity.Dispose() }
+    $mutex = [System.Threading.Mutex]::new($false, "Global\CSharpMCP.ClientRegistration.$userSid")
+    try
+    {
+        try
+        {
+            if (-not $mutex.WaitOne([TimeSpan]::FromMinutes(10)))
+            {
+                throw 'Timed out waiting for another CSharpMCP client registration or cleanup operation.'
+            }
+        }
+        catch [System.Threading.AbandonedMutexException]
+        {
+            # WaitOne transferred ownership. The state already records any in-flight add.
+        }
+        return $mutex
+    }
+    catch
+    {
+        $mutex.Dispose()
+        throw
+    }
+}
+
+function Exit-ClientRegistrationLock
+{
+    param([System.Threading.Mutex] $Mutex)
+
+    try { $Mutex.ReleaseMutex() }
+    finally { $Mutex.Dispose() }
+}
+
 function New-ClientCommandJob
 {
     if (-not ('CSharpMcp.Installer.ClientCommandJob' -as [type]))
