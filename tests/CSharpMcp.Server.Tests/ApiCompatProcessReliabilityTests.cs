@@ -8,6 +8,8 @@ namespace CSharpMcp.Tests;
 
 public sealed class ApiCompatProcessReliabilityTests
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+
     [Fact]
     public async Task CancellingApiCompatReapsTheChildHoldingItsInput()
     {
@@ -17,9 +19,10 @@ public sealed class ApiCompatProcessReliabilityTests
         }
 
         var directory = Directory.CreateTempSubdirectory("CSharpMCP-ApiCompatProcess-");
+        Exception? testFailure = null;
         try
         {
-            var inputPath = Path.Combine(directory.FullName, "Input.dll");
+            var inputPath = Path.Combine(directory.FullName, "fixture.input");
             var childMarker = Path.Combine(directory.FullName, "child.txt");
             File.WriteAllText(inputPath, "Fixture input");
             var executable = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -75,8 +78,7 @@ public sealed class ApiCompatProcessReliabilityTests
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => invocation.WaitAsync(TimeSpan.FromSeconds(8)));
                 using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
                 await child.WaitForExitAsync(exitTimeout.Token);
-                using var input = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.None);
-                Assert.True(input.CanRead);
+                await VerifyInputReleasedAsync(inputPath);
             }
             finally
             {
@@ -104,9 +106,41 @@ public sealed class ApiCompatProcessReliabilityTests
                 }
             }
         }
+        catch (Exception exception)
+        {
+            testFailure = exception;
+            throw;
+        }
         finally
         {
-            directory.Delete(recursive: true);
+            try
+            {
+                directory.Delete(recursive: true);
+            }
+            catch (IOException cleanupFailure) when (testFailure is not null)
+            {
+                // Preserve the assertion failure that led to cleanup.
+                testFailure.Data["FixtureCleanupFailure"] = cleanupFailure.ToString();
+            }
+        }
+    }
+
+    private static async Task VerifyInputReleasedAsync(string inputPath)
+    {
+        var retry = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                // Delete under the same exclusive handle used to verify release.
+                using var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.None, 4096, FileOptions.DeleteOnClose);
+                Assert.True(input.CanRead);
+                return;
+            }
+            catch (IOException exception) when (exception.HResult == WindowsSharingViolation && retry.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50));
+            }
         }
     }
 
