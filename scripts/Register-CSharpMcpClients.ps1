@@ -151,7 +151,7 @@ function Register-Client
             InstalledByInstaller = $previouslyOwned
             AwaitingVerification = $awaitingVerification
             ExpectedConfiguration = $expectedConfiguration
-            Details = "$commandName was not found on PATH; registration was skipped."
+            Details = "$commandName was not found on PATH or in its default Windows installation locations; registration was skipped."
         }
     }
 

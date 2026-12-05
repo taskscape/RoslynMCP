@@ -973,6 +973,102 @@ Start-Sleep -Seconds 30
         $env:FAKE_MCP_EXISTING = $previousFakeExisting
         $env:FAKE_MCP_SERVER = $previousFakeServer
     }
+
+    $fallbackEnvironment = @{}
+    foreach ($variableName in @('PATH', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'ProgramFiles', 'FAKE_MCP_LOG', 'FAKE_MCP_EXISTING', 'FAKE_MCP_SERVER'))
+    {
+        $fallbackEnvironment[$variableName] = [Environment]::GetEnvironmentVariable($variableName)
+    }
+
+    try
+    {
+        $fallbackProfile = Join-Path $temporaryRoot 'client profile'
+        $env:PATH = "$env:SystemRoot\System32"
+        $env:LOCALAPPDATA = Join-Path $fallbackProfile 'Local'
+        $env:APPDATA = Join-Path $fallbackProfile 'Roaming'
+        $env:USERPROFILE = $fallbackProfile
+        $env:ProgramFiles = Join-Path $temporaryRoot 'Program Files'
+        $env:FAKE_MCP_LOG = Join-Path $temporaryRoot 'fallback-arguments.log'
+        $env:FAKE_MCP_EXISTING = '0'
+        $env:FAKE_MCP_SERVER = $fakeServerPath
+
+        $codexDesktopRoot = Join-Path $temporaryRoot 'Codex MSIX package'
+        function Get-AppxPackage
+        {
+            [CmdletBinding()]
+            param([string] $Name)
+
+            if ($Name -eq 'OpenAI.Codex')
+            {
+                [pscustomobject]@{ InstallLocation = $codexDesktopRoot }
+            }
+        }
+
+        $defaultClients = @(
+            @{ Name = 'codex'; Path = (Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe') },
+            @{ Name = 'claude'; Path = (Join-Path $env:USERPROFILE '.local\bin\claude.exe') },
+            @{ Name = 'codex'; Path = (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\codex.exe') },
+            @{ Name = 'claude'; Path = (Join-Path $env:ProgramFiles 'WinGet\Links\claude.exe') },
+            @{ Name = 'codex'; Path = (Join-Path $codexDesktopRoot 'app\resources\codex.exe') }
+        )
+        foreach ($defaultClient in $defaultClients)
+        {
+            $null = [System.IO.Directory]::CreateDirectory((Split-Path -Parent $defaultClient.Path))
+            New-Item -ItemType File -Path $defaultClient.Path | Out-Null
+            $resolvedClient = Find-ClientCommand -Name $defaultClient.Name
+            if ($null -eq $resolvedClient -or $resolvedClient.Source -ne $defaultClient.Path)
+            {
+                throw "Client discovery did not resolve '$($defaultClient.Path)' with PATH restricted."
+            }
+            Remove-Item -LiteralPath $defaultClient.Path
+        }
+
+        $npmBin = Join-Path $env:APPDATA 'npm'
+        $null = [System.IO.Directory]::CreateDirectory($npmBin)
+        $env:PATH = "$temporaryRoot;$env:PATH"
+        foreach ($clientName in @('codex', 'claude'))
+        {
+            $pathShim = Join-Path $temporaryRoot "$clientName.cmd"
+            Copy-Item -LiteralPath $pathShim -Destination $npmBin
+            $resolvedClient = Find-ClientCommand -Name $clientName
+            if ($null -eq $resolvedClient -or $resolvedClient.Source -ne $pathShim)
+            {
+                throw "Client discovery did not prefer '$clientName' on PATH over the default install."
+            }
+        }
+
+        $env:PATH = "$env:SystemRoot\System32"
+        $fallbackStatePath = Join-Path $temporaryRoot 'fallback-registration-state.json'
+        $fallbackRecoveryPath = Join-Path $temporaryRoot 'fallback-cleanup.json'
+        & $registerClients -ServerPath $fakeServerPath -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath
+        $fallbackState = Get-Content -LiteralPath $fallbackStatePath -Raw | ConvertFrom-Json
+        if (@($fallbackState.Registrations | Where-Object { $_.Status -eq 'registered' -and $_.InstalledByInstaller }).Count -ne 2)
+        {
+            throw 'The registration helper did not verify both clients using their default install locations.'
+        }
+
+        & $unregisterClients -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath -RemoveInstallerState
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added") -or
+            (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.claude-added"))
+        {
+            throw 'The uninstall helper did not remove both registrations through their default installs.'
+        }
+
+        Remove-Item -LiteralPath (Join-Path $npmBin 'codex.cmd'), (Join-Path $npmBin 'claude.cmd')
+        & $registerClients -ServerPath $fakeServerPath -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath
+        $missingState = Get-Content -LiteralPath $fallbackStatePath -Raw | ConvertFrom-Json
+        if (@($missingState.Registrations | Where-Object { $_.Status -eq 'client-not-found' }).Count -ne 2)
+        {
+            throw 'The registration helper did not record both clients as missing.'
+        }
+    }
+    finally
+    {
+        foreach ($variableName in $fallbackEnvironment.Keys)
+        {
+            [Environment]::SetEnvironmentVariable($variableName, $fallbackEnvironment[$variableName])
+        }
+    }
 }
 finally
 {

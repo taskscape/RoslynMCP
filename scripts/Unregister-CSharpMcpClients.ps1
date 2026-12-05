@@ -28,7 +28,7 @@ function Remove-OwnedRegistration
     $command = Find-ClientCommand -Name $commandName
     if ($null -eq $command)
     {
-        return "$commandName is unavailable on PATH."
+        return "$commandName was not found on PATH or in its default Windows installation locations."
     }
 
     $lookupArguments = @(Get-ClientRegistrationArguments -Client $Client)

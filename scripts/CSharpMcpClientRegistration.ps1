@@ -2,9 +2,72 @@ function Find-ClientCommand
 {
     param([Parameter(Mandatory)][string] $Name)
 
-    return Get-Command -Name $Name -All -ErrorAction SilentlyContinue |
+    $command = Get-Command -Name $Name -All -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandType -in @('Application', 'ExternalScript') } |
         Select-Object -First 1
+    if ($command -or $Name -notin @('codex', 'claude'))
+    {
+        return $command
+    }
+
+    $candidatePaths = @(
+        if ($Name -eq 'codex' -and $env:LOCALAPPDATA)
+        {
+            Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe'
+        }
+        if ($Name -eq 'claude' -and $env:USERPROFILE)
+        {
+            Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+        }
+        if ($env:LOCALAPPDATA)
+        {
+            Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links\$Name.exe"
+        }
+        if ($env:ProgramFiles)
+        {
+            Join-Path $env:ProgramFiles "WinGet\Links\$Name.exe"
+        }
+        if ($env:APPDATA)
+        {
+            Join-Path $env:APPDATA "npm\$Name.cmd"
+        }
+    )
+
+    foreach ($candidatePath in $candidatePaths)
+    {
+        $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
+        if ($command)
+        {
+            return $command
+        }
+    }
+
+    if ($Name -eq 'codex')
+    {
+        # The desktop app ships a CLI under its versioned MSIX installation directory.
+        try
+        {
+            $packages = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop
+        }
+        catch
+        {
+            # AppX discovery may be unavailable in the current PowerShell session.
+            return
+        }
+
+        foreach ($package in $packages)
+        {
+            if ($package.InstallLocation)
+            {
+                $candidatePath = Join-Path $package.InstallLocation 'app\resources\codex.exe'
+                $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
+                if ($command)
+                {
+                    return $command
+                }
+            }
+        }
+    }
 }
 
 function Enter-ClientRegistrationLock
