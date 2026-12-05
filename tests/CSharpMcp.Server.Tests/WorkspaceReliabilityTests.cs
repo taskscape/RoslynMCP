@@ -807,6 +807,34 @@ public sealed class WorkspaceReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task AddingTheFirstMatchForAnExternalProjectReferenceGlobRefreshesTheWorkspace()
+    {
+        var app = CreateProject("App", "public sealed class Consumer { }",
+            """
+            <PropertyGroup><SiblingProjects>../References/*/*.csproj</SiblingProjects></PropertyGroup>
+            <ItemGroup><ProjectReference Include="$(SiblingProjects)" /></ItemGroup>
+            """);
+        var libraryDirectory = Directory.CreateDirectory(Path.Combine(root, "References", "Library")).FullName;
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        var before = initial.IsInvalidated ? await cache.GetSnapshotAsync(app, timeout.Token) : initial.Snapshot;
+        Assert.Single(before.Solution.Projects);
+        Assert.Null((await GetCompilationAsync(before, "App", timeout.Token)).GetTypeByMetadataName("Library.Component"));
+
+        File.WriteAllText(Path.Combine(libraryDirectory, "Component.cs"), "namespace Library; public sealed class Component { }");
+        File.WriteAllText(Path.Combine(libraryDirectory, "Library.csproj"), """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+            </Project>
+            """);
+
+        var refreshed = await WaitForFreshSnapshotAsync(cache, app, before, timeout.Token);
+        Assert.Equal(2, refreshed.Solution.ProjectIds.Count);
+        Assert.NotNull((await GetCompilationAsync(refreshed, "App", timeout.Token)).GetTypeByMetadataName("Library.Component"));
+    }
+
+    [Fact]
     public async Task WindowsProjectLoadsWithAnUppercaseExtension()
     {
         if (!OperatingSystem.IsWindows())

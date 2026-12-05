@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using CSharpMcp.Infrastructure;
 using Microsoft.CodeAnalysis;
@@ -122,7 +123,15 @@ internal sealed partial class RoslynAnalysisService
             {
                 if (!baselineById.TryGetValue(GetApiSurfaceKey(item), out var previous))
                 {
-                    changes.Add(new { severity = "NonBreaking", change = "added", baseline = (ApiSurfaceItem?)null, current = item });
+                    var requiresImplementation = item.AbstractMemberContainingTypeId is { } containingTypeId &&
+                        baselineById.ContainsKey((item.Project, item.AssemblyName, containingTypeId));
+                    changes.Add(new
+                    {
+                        severity = requiresImplementation ? "Breaking" : "NonBreaking",
+                        change = "added",
+                        baseline = (ApiSurfaceItem?)null,
+                        current = item
+                    });
                 }
                 else if (!previous.Kind.Equals(item.Kind, StringComparison.Ordinal) ||
                     AccessibilityRank(item.Accessibility) < AccessibilityRank(previous.Accessibility) ||
@@ -655,7 +664,12 @@ internal sealed partial class RoslynAnalysisService
                 symbol.IsOverride,
                 symbol.IsSealed,
                 details = DescribeApiMemberContract(symbol)
-            }, ApiJsonOptions));
+            }, ApiJsonOptions))
+        {
+            AbstractMemberContainingTypeId = symbol is not INamedTypeSymbol && symbol.IsAbstract && symbol.ContainingType is { } declaringType
+                ? SymbolResolver.GetStableId(declaringType)
+                : null
+        };
     }
 
     private static (string Project, string? AssemblyName, string Id) GetApiSurfaceKey(ApiSurfaceItem item) =>
@@ -1068,7 +1082,11 @@ internal sealed partial class RoslynAnalysisService
         IReadOnlyList<string>? TypeParameterConstraints = null,
         string? ContractFingerprint = null,
         string? AssemblyName = null,
-        JsonElement? MemberContract = null);
+        JsonElement? MemberContract = null)
+    {
+        [JsonIgnore]
+        public string? AbstractMemberContainingTypeId { get; init; }
+    }
 
     private sealed record OfficialApiCompatResult(
         string Engine,

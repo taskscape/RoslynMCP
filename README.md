@@ -105,7 +105,7 @@ The packaging definition is [installer/CSharpMCP.iss](installer/CSharpMCP.iss). 
 
 ### Automated GitHub releases
 
-`VERSION` is the authoritative installer release version. Every push to `main` runs `.github/workflows/publish-installer.yml`. The Windows runner builds and verifies the installer, writes a SHA-256 manifest, and checks both assets on the draft before publishing. Failed uploads leave a private draft. A rerun verifies the existing tag against the workflow commit before resuming the draft.
+`VERSION` is the authoritative installer release version. The workflow runs `Test-CSharpMcp.ps1` on pull requests and every push to `main`, including pushes that keep the same version. After verification succeeds on `main`, the release job checks whether publishing is needed. It builds and smoke-tests the installer, writes a SHA-256 manifest, and checks both assets on the draft before publishing. Failed uploads leave a private draft. A rerun verifies the existing tag against the workflow commit before resuming the draft.
 
 A complete public release is skipped. If the public installer is present and only its manifest is missing, rerun the workflow from the release commit to regenerate the manifest from that published installer. If the installer is missing, restore the original verified installer and matching manifest or publish a new version.
 

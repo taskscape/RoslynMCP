@@ -78,7 +78,10 @@ internal static class EvaluatedProjectImports
                     }
                 }
 
-                foreach (var glob in project.GetAllGlobs("Compile").Concat(project.GetAllGlobs("AdditionalFiles")))
+                var globs = project.GetAllGlobs("Compile")
+                    .Concat(project.GetAllGlobs("AdditionalFiles"))
+                    .Concat(project.GetAllGlobs("ProjectReference"));
+                foreach (var glob in globs)
                 {
                     var roots = glob.IncludeGlobs.Select(spec => MSBuildGlob.Parse(projectDirectory, spec))
                         .Where(pattern => pattern.IsLegal)

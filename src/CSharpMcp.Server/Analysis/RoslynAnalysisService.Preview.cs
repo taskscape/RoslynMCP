@@ -116,7 +116,7 @@ internal sealed partial class RoslynAnalysisService
             .Where(move => !page.LinkedFileConflicts.Any(conflict =>
                 PhysicalFilePathComparer.Equals(conflict.File, Path.GetFullPath(move.OldFile))))
             .ToArray();
-        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, changedDocumentIds);
+        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, changedDocumentIds.Concat(page.ProjectedDocuments.Keys));
 
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
@@ -125,7 +125,7 @@ internal sealed partial class RoslynAnalysisService
             includeAnalyzers: false,
             cancellationToken).ConfigureAwait(false);
         var renamedDiagnostics = await CollectDiagnosticRecordsAsync(
-            changedSolution,
+            page.ValidationSolution,
             affectedProjectIds,
             DiagnosticSeverity.Warning,
             includeAnalyzers: false,
@@ -407,13 +407,13 @@ internal sealed partial class RoslynAnalysisService
             changedSolution = changedSolution.WithDocumentSyntaxRoot(documentId, changedRoot);
         }
 
-        var bindingChanges = await FindSignatureBindingChangesAsync(changedSolution, changesByDocument,
-            cancellationToken).ConfigureAwait(false);
         var editedDocuments = changesByDocument.Where(entry => entry.Value.Values.Any(edit => edit.CallSite?.Rewrite != false))
             .Select(entry => entry.Key).ToArray();
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, editedDocuments, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
-        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, editedDocuments);
+        var bindingChanges = await FindSignatureBindingChangesAsync(snapshot.Solution, page, changesByDocument,
+            cancellationToken).ConfigureAwait(false);
+        var affectedProjectIds = GetPreviewAffectedProjects(snapshot.Solution, editedDocuments.Concat(page.ProjectedDocuments.Keys));
         var originalDiagnostics = await CollectDiagnosticRecordsAsync(
             snapshot.Solution,
             affectedProjectIds,
@@ -421,7 +421,7 @@ internal sealed partial class RoslynAnalysisService
             includeAnalyzers: false,
             cancellationToken).ConfigureAwait(false);
         var changedDiagnostics = await CollectDiagnosticRecordsAsync(
-            changedSolution,
+            page.ValidationSolution,
             affectedProjectIds,
             DiagnosticSeverity.Warning,
             includeAnalyzers: false,
@@ -859,7 +859,8 @@ internal sealed partial class RoslynAnalysisService
     }
 
     private static async Task<IReadOnlyList<SignatureBinding>> FindSignatureBindingChangesAsync(
-        Solution solution,
+        Solution originalSolution,
+        RefactorEditPage page,
         IReadOnlyDictionary<DocumentId, Dictionary<TextSpan, SignatureEdit>> changesByDocument,
         CancellationToken cancellationToken)
     {
@@ -867,12 +868,19 @@ internal sealed partial class RoslynAnalysisService
         var bindings = new List<SignatureBinding>();
         foreach (var (documentId, edits) in changesByDocument)
         {
-            var document = solution.GetDocument(documentId)!;
+            var document = page.ValidationSolution.GetDocument(documentId)!;
             var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
             var model = await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            var physicalChanges = page.ProjectedDocuments.GetValueOrDefault(documentId);
             foreach (var (span, edit) in edits)
             {
                 var parent = root?.GetAnnotatedNodes(edit.Annotation).SingleOrDefault()?.Parent;
+                if (parent is null && root is not null && physicalChanges is not null)
+                {
+                    // Re-parsing a different linked text can discard the annotations on the planned edits.
+                    parent = FindProjectedSignatureParent(root, span.Start, physicalChanges);
+                }
+
                 if (edit.CallSite is null)
                 {
                     if (!declarations.TryGetValue(edit.MethodIndex, out var updatedDeclarations))
@@ -906,6 +914,13 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
+        foreach (var (documentId, physicalChanges) in page.ProjectedDocuments)
+        {
+            bindings.AddRange(await GetAdditionalLinkedBindingsAsync(
+                originalSolution.GetDocument(documentId)!, page.ValidationSolution.GetDocument(documentId)!,
+                changesByDocument.GetValueOrDefault(documentId), physicalChanges, cancellationToken).ConfigureAwait(false));
+        }
+
         var changes = new List<SignatureBinding>();
         foreach (var binding in bindings)
         {
@@ -929,6 +944,69 @@ internal sealed partial class RoslynAnalysisService
         }
 
         return changes;
+    }
+
+    private static async Task<IReadOnlyList<SignatureBinding>> GetAdditionalLinkedBindingsAsync(
+        Document original,
+        Document projected,
+        IReadOnlyDictionary<TextSpan, SignatureEdit>? plannedEdits,
+        IReadOnlyList<TextChange> physicalChanges,
+        CancellationToken cancellationToken)
+    {
+        var originalRoot = await original.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+        var originalModel = await original.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+        var projectedRoot = await projected.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+        var projectedModel = await projected.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+        if (originalRoot is null || originalModel is null || projectedRoot is null || projectedModel is null)
+        {
+            return [];
+        }
+
+        var bindings = new List<SignatureBinding>();
+        foreach (var arguments in originalRoot.DescendantNodes().OfType<ArgumentListSyntax>())
+        {
+            if (plannedEdits?.ContainsKey(arguments.Span) == true || arguments.Parent is not { } call ||
+                GetSignatureOperation(originalModel, call, cancellationToken).Method is not { } originalTarget)
+            {
+                continue;
+            }
+
+            var projectedCall = FindProjectedSignatureParent(projectedRoot, arguments.SpanStart, physicalChanges);
+            var target = projectedCall is null ? null : GetSignatureOperation(projectedModel, projectedCall, cancellationToken).Method;
+            var candidateReason = target is null && projectedCall is not null
+                ? projectedModel.GetSymbolInfo(projectedCall, cancellationToken).CandidateReason
+                : CandidateReason.None;
+            bindings.Add(new SignatureBinding(original.Id, arguments.Span, -1, originalTarget, target, candidateReason));
+        }
+
+        return bindings;
+    }
+
+    private static SyntaxNode? FindProjectedSignatureParent(
+        SyntaxNode root, int originalOpenParenthesis, IReadOnlyList<TextChange> physicalChanges)
+    {
+        var position = originalOpenParenthesis;
+        foreach (var change in physicalChanges)
+        {
+            if (change.Span.End <= originalOpenParenthesis)
+            {
+                position += (change.NewText?.Length ?? 0) - change.Span.Length;
+                continue;
+            }
+
+            if (change.Span.Start < originalOpenParenthesis)
+            {
+                return null;
+            }
+
+            break;
+        }
+
+        var token = root.FindToken(position);
+        return token.SpanStart == position && token.IsKind(SyntaxKind.OpenParenToken) &&
+               token.Parent is ParameterListSyntax or ArgumentListSyntax
+            ? token.Parent.Parent
+            : null;
     }
 
     private static IMethodSymbol? GetAdjustedSignatureDeclaration(
@@ -956,6 +1034,8 @@ internal sealed partial class RoslynAnalysisService
         var changes = new List<object>();
         var documents = new List<object>();
         var linkedFileConflicts = new List<RefactorLinkedFileConflict>();
+        var validationSolution = changedSolution;
+        var projectedDocuments = new Dictionary<DocumentId, TextChange[]>();
         var totalChanges = 0;
         var omittedOversizedEdits = 0;
         var remainingText = MaximumPreviewTextPerPage;
@@ -966,6 +1046,9 @@ internal sealed partial class RoslynAnalysisService
             .ThenBy(document => document.Id.Id)
             .GroupBy(document => document.FilePath is { } path ? Path.GetFullPath(path) : document.Id.Id.ToString("D"),
                 PhysicalFilePathComparer);
+        var linkedDocumentsByPath = originalSolution.Projects.SelectMany(project => project.Documents)
+            .Where(document => document.FilePath is not null)
+            .ToLookup(document => Path.GetFullPath(document.FilePath!), PhysicalFilePathComparer);
         foreach (var sameFile in documentsByPhysicalFile)
         {
             var original = sameFile.First();
@@ -976,10 +1059,13 @@ internal sealed partial class RoslynAnalysisService
             var documentChanges = (await changed.GetTextChangesAsync(original, cancellationToken).ConfigureAwait(false))
                 .OrderBy(change => change.Span.Start)
                 .ToArray();
-            if (sameFile.Skip(1).Any())
+            var linkedDocuments = original.FilePath is null
+                ? []
+                : linkedDocumentsByPath[sameFile.Key].Where(document => document.Id != original.Id).ToArray();
+            if (linkedDocuments.Length > 0)
             {
                 var (mergedChanges, conflict) = await MergeLinkedFileChangesAsync(
-                    sameFile.Skip(1), changedSolution, originalText, changedText, documentChanges, cancellationToken).ConfigureAwait(false);
+                    linkedDocuments, changedSolution, originalText, changedText, documentChanges, cancellationToken).ConfigureAwait(false);
                 if (conflict is not null)
                 {
                     linkedFileConflicts.Add(new RefactorLinkedFileConflict(sameFile.Key, conflict));
@@ -988,6 +1074,15 @@ internal sealed partial class RoslynAnalysisService
 
                 documentChanges = mergedChanges;
                 changedText = originalText.WithChanges(documentChanges);
+                foreach (var context in linkedDocuments.Prepend(original))
+                {
+                    var planned = await changedSolution.GetDocument(context.Id)!.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                    if (!planned.ContentEquals(changedText))
+                    {
+                        validationSolution = validationSolution.WithDocumentText(context.Id, changedText);
+                        projectedDocuments.Add(context.Id, documentChanges);
+                    }
+                }
             }
 
             documents.Add(new
@@ -1022,7 +1117,8 @@ internal sealed partial class RoslynAnalysisService
             }
         }
 
-        return new RefactorEditPage(changes, documents, totalChanges, pageOffset + changes.Count, omittedOversizedEdits, linkedFileConflicts);
+        return new RefactorEditPage(changes, documents, totalChanges, pageOffset + changes.Count, omittedOversizedEdits,
+            linkedFileConflicts, validationSolution, projectedDocuments);
     }
 
     private static async Task<(TextChange[] Changes, string? Conflict)> MergeLinkedFileChangesAsync(
@@ -1596,7 +1692,9 @@ internal sealed partial class RoslynAnalysisService
         int TotalChanges,
         int NextOffset,
         int OmittedOversizedEdits,
-        IReadOnlyList<RefactorLinkedFileConflict> LinkedFileConflicts)
+        IReadOnlyList<RefactorLinkedFileConflict> LinkedFileConflicts,
+        Solution ValidationSolution,
+        IReadOnlyDictionary<DocumentId, TextChange[]> ProjectedDocuments)
     {
         public bool HasMore => NextOffset < TotalChanges;
 

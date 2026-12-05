@@ -26,6 +26,35 @@ if ($version -notmatch '^\d+\.\d+\.\d+$')
 }
 
 $workflow = Get-Content -LiteralPath $workflowPath -Raw
+$triggers = [regex]::Match($workflow, '(?ms)^on:\r?\n(?<body>.*?)(?=^\S|\z)').Groups['body'].Value
+$jobs = [regex]::Match($workflow, '(?ms)^jobs:\r?\n(?<body>.*?)(?=^\S|\z)').Groups['body'].Value
+$verifyJob = [regex]::Match($jobs, '(?ms)^  verify:\r?\n(?<body>.*?)(?=^  \S|\z)').Groups['body'].Value
+$releaseJob = [regex]::Match($jobs, '(?ms)^  release:\r?\n(?<body>.*?)(?=^  \S|\z)').Groups['body'].Value
+
+if ($triggers -notmatch '(?m)^  push:\r?\n    branches:\r?\n      - main\r?$' -or
+    $triggers -notmatch '(?m)^  pull_request:\r?$' -or
+    $triggers -match '(?m)^\s+(?:paths|paths-ignore):')
+{
+    throw 'Verification must run on pushes to main and on pull requests.'
+}
+
+if ($workflow -match '(?m)^concurrency:' -or
+    $workflow -notmatch '(?m)^permissions:\r?\n  contents: read\r?$' -or
+    $verifyJob -match '(?m)^\s+(?:if|needs|concurrency):' -or
+    $verifyJob -notmatch '(?m)^        run: \./scripts/Test-CSharpMcp\.ps1\r?$' -or
+    $verifyJob -match '(?m)^\s+contents: write\r?$')
+{
+    throw 'Verification must run the full suite without depending on release state or write permissions.'
+}
+
+if ($releaseJob -notmatch '(?m)^    needs: verify\r?$' -or
+    $releaseJob -notmatch "(?m)^    if: github\.ref == 'refs/heads/main' && \(github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'\)\r?$" -or
+    $releaseJob -notmatch '(?m)^          \./scripts/Build-Installer\.ps1 -Version .+ -SkipTests\r?$' -or
+    $releaseJob -match '(?m)\s-SkipInstallerSmokeTest\b')
+{
+    throw 'Publishing must depend on verification, run only for main release events, and keep the installer smoke test.'
+}
+
 $requiredWorkflowEvidence = @(
     'branches:',
     '- main',
@@ -256,4 +285,4 @@ finally
     $temporaryDirectory.Delete()
 }
 
-Write-Host "Validated draft recovery, partial uploads, checksum repair, and main-branch release publishing for CSharpMCP $version."
+Write-Host "Validated pull request and main-branch verification, draft recovery, partial uploads, checksum repair, and release publishing for CSharpMCP $version."

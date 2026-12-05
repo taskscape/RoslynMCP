@@ -602,6 +602,84 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("unresolved")]
+    [InlineData("rebound")]
+    [InlineData("unchanged")]
+    public async Task SignaturePreviewChecksThePhysicalPatchInAnIndependentLinkedProject(string expectedBinding)
+    {
+        var betaMethods = expectedBinding switch
+        {
+            "rebound" => "public int Compute(int value) => value; public int Compute(int value, int extra) => extra;",
+            "unchanged" => "public int Compute(int value, int extra = 0) => value;",
+            _ => "public int Compute(int value) => value;"
+        };
+        var source = $$"""
+            #if ALPHA
+            using Current = Alpha.Service;
+            namespace Alpha { public class Service { public int Compute(int value) => value; } }
+            #else
+            using Current = Beta.Service;
+            namespace Beta { public class Service { {{betaMethods}} } }
+            #endif
+            public class Consumer { public int Run() => new Current().Compute(1); }
+            """;
+        WriteSource("Shared.cs", source);
+        foreach (var project in new[] { "Alpha", "Beta" })
+        {
+            Directory.CreateDirectory(Path.Combine(root, project));
+            WriteSource(Path.Combine(project, $"{project}.csproj"), $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <DefineConstants>{{project.ToUpperInvariant()}}</DefineConstants>
+                  </PropertyGroup>
+                  <ItemGroup><Compile Include="../Shared.cs" Link="Shared.cs" /></ItemGroup>
+                </Project>
+                """);
+        }
+
+        var workspacePath = Path.Combine(root, "PreviewFixture.slnx");
+        File.WriteAllText(workspacePath, """
+            <Solution>
+              <Project Path="Alpha/Alpha.csproj" />
+              <Project Path="Beta/Beta.csproj" />
+            </Solution>
+            """);
+
+        var result = await PreviewAsync("M:Alpha.Service.Compute(System.Int32)", signature: "(int value, int extra)",
+            workspacePath: workspacePath, projectName: "Alpha");
+        var conflicts = result.GetProperty("conflicts");
+        Assert.Equal(expectedBinding != "unchanged", conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        var diagnostics = conflicts.GetProperty("introducedDiagnostics").EnumerateArray();
+        if (expectedBinding == "unresolved")
+        {
+            Assert.Contains(diagnostics, diagnostic => diagnostic.GetProperty("Project").GetString() == "Beta" &&
+                diagnostic.GetProperty("Id").GetString() == "CS1739");
+        }
+        else
+        {
+            Assert.Empty(diagnostics);
+        }
+
+        var bindings = conflicts.GetProperty("bindingChanges").EnumerateArray();
+        if (expectedBinding == "unchanged")
+        {
+            Assert.Empty(bindings);
+        }
+        else
+        {
+            var binding = Assert.Single(bindings);
+            Assert.Equal("Beta", binding.GetProperty("location").GetProperty("Project").GetString());
+            Assert.Equal(expectedBinding, binding.GetProperty("status").GetString());
+            Assert.Equal("M:Beta.Service.Compute(System.Int32)", binding.GetProperty("originalTarget").GetString());
+            Assert.Equal(expectedBinding == "rebound" ? "M:Beta.Service.Compute(System.Int32,System.Int32)" : null,
+                binding.GetProperty("actualTarget").GetString());
+        }
+
+        Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Shared.cs")));
+    }
+
     [Fact]
     public async Task DiagnosticDeltaIgnoresLineMovementAndCountsDuplicateOccurrences()
     {

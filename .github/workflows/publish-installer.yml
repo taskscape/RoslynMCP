@@ -1,21 +1,43 @@
-name: Publish Windows installer
+name: Verify and publish Windows installer
 
 on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: csharpmcp-release-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
 
 jobs:
+  verify:
+    name: Verify repository
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the revision
+        uses: actions/checkout@v6
+
+      - name: Install the pinned .NET SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: Run repository verification
+        shell: pwsh
+        run: ./scripts/Test-CSharpMcp.ps1
+
   release:
     name: Build and publish versioned installer
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    concurrency:
+      group: csharpmcp-release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: windows-2025
     timeout-minutes: 60
 
@@ -58,7 +80,7 @@ jobs:
         if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         shell: pwsh
         run: |
-          ./scripts/Build-Installer.ps1 -Version '${{ steps.version.outputs.version }}'
+          ./scripts/Build-Installer.ps1 -Version '${{ steps.version.outputs.version }}' -SkipTests
 
       - name: Create the checksum manifest
         if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'

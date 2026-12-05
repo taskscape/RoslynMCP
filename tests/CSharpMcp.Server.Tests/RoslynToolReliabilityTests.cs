@@ -583,6 +583,42 @@ public sealed class RoslynToolReliabilityTests : IDisposable
     }
 
     [Fact]
+    public async Task JsonApiBaselineReportsAddedAbstractMembersOnExistingTypesAsBreaking()
+    {
+        var original = Write("Original/Fixture.csproj", ProjectXml);
+        Write("Original/Contracts.cs", """
+            namespace Fixture;
+            public interface IContract { void Existing(); }
+            public abstract class Base { }
+            """);
+        var changed = Write("Changed/Fixture.csproj", ProjectXml);
+        Write("Changed/Contracts.cs", """
+            namespace Fixture;
+            public interface IContract { void Existing(); void Required(); void WithDefault() { } }
+            public abstract class Base { protected abstract void Required(); public void Concrete() { } }
+            public interface INewContract { void Required(); }
+            public abstract class NewBase { protected abstract void Required(); }
+            """);
+
+        var surface = Serialize(await analysis.GetApiCompatibilityAsync(original, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data").GetProperty("currentSurface");
+        var baseline = Write("baseline.json", surface.GetRawText());
+        var result = Serialize(await analysis.GetApiCompatibilityAsync(changed, null, baseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        var additions = result.GetProperty("changes").EnumerateArray()
+            .Where(item => item.GetProperty("change").GetString() == "added")
+            .ToDictionary(item => item.GetProperty("current").GetProperty("id").GetString()!,
+                item => item.GetProperty("severity").GetString());
+        Assert.Equal(2, result.GetProperty("counts").GetProperty("breaking").GetInt32());
+        Assert.Equal("Breaking", additions["M:Fixture.IContract.Required"]);
+        Assert.Equal("Breaking", additions["M:Fixture.Base.Required"]);
+        Assert.Equal("NonBreaking", additions["M:Fixture.IContract.WithDefault"]);
+        Assert.Equal("NonBreaking", additions["M:Fixture.Base.Concrete"]);
+        Assert.Equal("NonBreaking", additions["M:Fixture.INewContract.Required"]);
+        Assert.Equal("NonBreaking", additions["M:Fixture.NewBase.Required"]);
+    }
+
+    [Fact]
     public async Task ApiSurfaceExcludesTypesAndMembersInsideNonPublicContainers()
     {
         var project = Write("Fixture.csproj", ProjectXml);
