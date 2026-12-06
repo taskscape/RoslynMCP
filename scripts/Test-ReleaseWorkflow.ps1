@@ -42,9 +42,11 @@ if ($workflow -match '(?m)^concurrency:' -or
     $workflow -notmatch '(?m)^permissions:\r?\n  contents: read\r?$' -or
     $verifyJob -match '(?m)^\s+(?:if|needs|concurrency):' -or
     $verifyJob -notmatch '(?m)^        run: \./scripts/Test-CSharpMcp\.ps1\r?$' -or
+    $verifyJob -notmatch '(?m)^        run: \./scripts/Build-Installer\.ps1 -SkipTests\r?$' -or
+    $verifyJob -match '(?m)\s-SkipInstallerSmokeTest\b' -or
     $verifyJob -match '(?m)^\s+contents: write\r?$')
 {
-    throw 'Verification must run the full suite without depending on release state or write permissions.'
+    throw 'Verification must run the full suite and the installer smoke test independently of release state and write permissions.'
 }
 
 if ($releaseJob -notmatch '(?m)^    needs: verify\r?$' -or

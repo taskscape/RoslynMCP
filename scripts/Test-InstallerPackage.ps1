@@ -28,8 +28,10 @@ if (Test-Path -LiteralPath $productionUninstallKey)
 
 function Test-InstalledServerStartup
 {
-    param([string] $ServerPath, [string] $LogDirectory)
+    param([string] $ServerPath, [string] $LogDirectory, [string] $ExpectedVersion)
 
+    # Inno Setup pads executable version strings in its version resource.
+    $ExpectedVersion = $ExpectedVersion.Trim()
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new($ServerPath)
     $startInfo.WorkingDirectory = Split-Path -Parent $ServerPath
     $startInfo.UseShellExecute = $false
@@ -72,6 +74,10 @@ function Test-InstalledServerStartup
             $response.result.serverInfo.name -ne 'csharp-roslyn')
         {
             throw "The packaged MCP server did not return the expected initialization response: $($firstMessage.Result)"
+        }
+        if ($response.result.serverInfo.version -cne $ExpectedVersion)
+        {
+            throw "The packaged MCP server reported version '$($response.result.serverInfo.version)'. Expected installer version '$ExpectedVersion'."
         }
     }
     finally
@@ -127,7 +133,9 @@ try
             throw "Smoke installation is missing '$relativePath'."
         }
     }
-    Test-InstalledServerStartup -ServerPath (Join-Path $smokePath 'server\CSharpMcp.Server.exe') -LogDirectory (Join-Path $skillsProfilePath 'logs')
+    $installerVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($resolvedInstallerPath).ProductVersion
+    Test-InstalledServerStartup -ServerPath (Join-Path $smokePath 'server\CSharpMcp.Server.exe') `
+        -LogDirectory (Join-Path $skillsProfilePath 'logs') -ExpectedVersion $installerVersion
 
     $installedSkills = @(Get-ChildItem -LiteralPath (Join-Path $smokePath '.agents\skills') -Directory)
     if ($installedSkills.Count -ne 34)

@@ -7,6 +7,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Operations;
 using Serilog;
 
 namespace CSharpMcp.Analysis;
@@ -57,7 +58,7 @@ internal sealed partial class RoslynAnalysisService
                 id = project.Id.Id,
                 project.Name,
                 project.FilePath,
-                targetFrameworks = ReadTargetFrameworks(project.FilePath),
+                targetFrameworks = snapshot.GetProjectMetadata(project)?.TargetFrameworks ?? [],
                 evaluatedConfiguration = snapshot.Configuration,
                 evaluatedTargetFramework = snapshot.TargetFramework,
                 outputKind = project.CompilationOptions?.OutputKind.ToString(),
@@ -88,9 +89,18 @@ internal sealed partial class RoslynAnalysisService
         string symbolQuery,
         string? projectName,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await GetSymbolInfoAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetSymbolInfoAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        int maxResults,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var limit = BoundLimit(maxResults);
         var symbols = await SymbolResolver.ResolveManyAsync(
             snapshot.Solution,
@@ -130,9 +140,20 @@ internal sealed partial class RoslynAnalysisService
         string? referenceKinds,
         bool includeDeclarations,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await FindReferencesAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, referenceKinds, includeDeclarations, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> FindReferencesAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        string? referenceKinds,
+        bool includeDeclarations,
+        int maxResults,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(
             snapshot.Solution,
             symbolQuery,
@@ -154,7 +175,7 @@ internal sealed partial class RoslynAnalysisService
         var classified = new List<(ReferenceLocation Location, IReadOnlyList<string> Kinds)>();
         foreach (var location in locations)
         {
-            var kinds = await ClassifyReferenceKindsAsync(symbol, location, cancellationToken).ConfigureAwait(false);
+            var kinds = await ClassifyReferenceKindsAsync(snapshot, symbol, location, cancellationToken).ConfigureAwait(false);
             if (requestedKinds.Count == 0 || kinds.Any(requestedKinds.Contains))
             {
                 classified.Add((location, kinds));
@@ -162,16 +183,12 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var results = new List<ReferenceDescriptor>();
-        if (includeDeclarations && (requestedKinds.Count == 0 || requestedKinds.Contains("declaration")))
+        var declarationLocations = includeDeclarations && (requestedKinds.Count == 0 || requestedKinds.Contains("declaration"))
+            ? symbol.Locations.Where(location => location.IsInSource).ToArray()
+            : [];
+        foreach (var declaration in await CreatePositionsAsync(declarationLocations, snapshot.Solution, limit, cancellationToken).ConfigureAwait(false))
         {
-            foreach (var declaration in await CreatePositionsAsync(
-                         symbol.Locations.Where(location => location.IsInSource),
-                         snapshot.Solution,
-                         limit,
-                         cancellationToken).ConfigureAwait(false))
-            {
-                results.Add(new ReferenceDescriptor("declaration", declaration, ["declaration"]));
-            }
+            results.Add(new ReferenceDescriptor("declaration", declaration, ["declaration"]));
         }
 
         foreach (var item in classified.Take(Math.Max(0, limit - results.Count)))
@@ -190,7 +207,7 @@ internal sealed partial class RoslynAnalysisService
             counts = results.SelectMany(reference => reference.Kinds ?? [reference.Role])
                 .GroupBy(role => role, StringComparer.Ordinal)
                 .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal)
-        }, results.Count, classified.Count + (includeDeclarations ? symbol.DeclaringSyntaxReferences.Length : 0) > results.Count, snapshot);
+        }, results.Count, classified.Count + declarationLocations.Length > results.Count, snapshot);
     }
 
     /// <summary>
@@ -203,9 +220,20 @@ internal sealed partial class RoslynAnalysisService
         string direction,
         int maxDepth,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await GetCallHierarchyAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, direction, maxDepth, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetCallHierarchyAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        string direction,
+        int maxDepth,
+        int maxResults,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var root = await SymbolResolver.ResolveSingleAsync(
             snapshot.Solution,
             symbolQuery,
@@ -225,11 +253,12 @@ internal sealed partial class RoslynAnalysisService
         var depthLimit = Math.Clamp(maxDepth, 1, 5);
         var resultLimit = BoundLimit(maxResults);
         var edges = new List<object>();
+        var truncated = false;
         var queue = new Queue<(ISymbol Symbol, int Depth)>();
-        var visited = new HashSet<string>(StringComparer.Ordinal) { SymbolResolver.GetStableId(root) };
+        var visited = new HashSet<ISymbol>(SymbolEqualityComparer.Default) { root };
         queue.Enqueue((root, 0));
 
-        while (queue.Count > 0 && edges.Count < resultLimit)
+        while (queue.Count > 0 && !truncated)
         {
             var (current, depth) = queue.Dequeue();
             if (depth >= depthLimit)
@@ -242,6 +271,12 @@ internal sealed partial class RoslynAnalysisService
                 var callers = await SymbolFinder.FindCallersAsync(current, snapshot.Solution, cancellationToken).ConfigureAwait(false);
                 foreach (var caller in callers.OrderBy(item => SymbolResolver.GetStableId(item.CallingSymbol), StringComparer.Ordinal))
                 {
+                    if (edges.Count == resultLimit)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
                     edges.Add(new
                     {
                         direction = "caller",
@@ -251,14 +286,10 @@ internal sealed partial class RoslynAnalysisService
                         locations = await CreatePositionsAsync(caller.Locations, snapshot.Solution, 5, cancellationToken).ConfigureAwait(false)
                     });
                     EnqueueIfNew(caller.CallingSymbol, depth + 1, visited, queue);
-                    if (edges.Count >= resultLimit)
-                    {
-                        break;
-                    }
                 }
             }
 
-            if (edges.Count >= resultLimit)
+            if (truncated)
             {
                 break;
             }
@@ -268,6 +299,12 @@ internal sealed partial class RoslynAnalysisService
                 var callees = await FindDirectCalleesAsync(current, snapshot.Solution, cancellationToken).ConfigureAwait(false);
                 foreach (var callee in callees.OrderBy(SymbolResolver.GetStableId, StringComparer.Ordinal))
                 {
+                    if (edges.Count == resultLimit)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
                     edges.Add(new
                     {
                         direction = "callee",
@@ -276,10 +313,6 @@ internal sealed partial class RoslynAnalysisService
                         to = await DescribeSymbolAsync(callee, snapshot.Solution, cancellationToken).ConfigureAwait(false)
                     });
                     EnqueueIfNew(callee, depth + 1, visited, queue);
-                    if (edges.Count >= resultLimit)
-                    {
-                        break;
-                    }
                 }
             }
         }
@@ -290,7 +323,7 @@ internal sealed partial class RoslynAnalysisService
             direction = normalizedDirection,
             maxDepth = depthLimit,
             edges
-        }, edges.Count, edges.Count >= resultLimit && queue.Count > 0, snapshot);
+        }, edges.Count, truncated, snapshot);
     }
 
     /// <summary>
@@ -301,9 +334,18 @@ internal sealed partial class RoslynAnalysisService
         string symbolQuery,
         string? projectName,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await GetImplementationMapAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetImplementationMapAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        int maxResults,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(
             snapshot.Solution,
             symbolQuery,
@@ -365,7 +407,7 @@ internal sealed partial class RoslynAnalysisService
         foreach (var location in locations.Take(limit))
         {
             usages.Add(new ReferenceDescriptor(
-                await ClassifyTypeUsageAsync(location, cancellationToken).ConfigureAwait(false),
+                await ClassifyTypeUsageAsync(symbol, location, cancellationToken).ConfigureAwait(false),
                 await CreatePositionAsync(location.Document, location.Location, cancellationToken).ConfigureAwait(false)));
         }
 
@@ -565,7 +607,7 @@ internal sealed partial class RoslynAnalysisService
                 id = project.Id.Id,
                 project.Name,
                 project.FilePath,
-                targetFrameworks = ReadTargetFrameworks(project.FilePath),
+                targetFrameworks = snapshot.GetProjectMetadata(project)?.TargetFrameworks ?? [],
                 evaluatedConfiguration = snapshot.Configuration,
                 evaluatedTargetFramework = snapshot.TargetFramework,
                 projectReferences = project.ProjectReferences.Select(reference => new
@@ -591,7 +633,7 @@ internal sealed partial class RoslynAnalysisService
                     .Distinct(StringComparer.Ordinal)
                     .Order(StringComparer.Ordinal)
                     .ToArray(),
-                packageReferences = ReadPackageReferences(project.FilePath),
+                packageReferences = snapshot.GetProjectMetadata(project)?.PackageReferences ?? [],
                 assemblyReferences = project.MetadataReferences
                     .Select(reference => reference.Display)
                     .Where(display => display is not null)
@@ -641,8 +683,7 @@ internal sealed partial class RoslynAnalysisService
                 {
                     var target = model.GetSymbolInfo(name, cancellationToken).Symbol;
                     var targetType = target as INamedTypeSymbol ?? target?.ContainingType;
-                    var enclosing = model.GetEnclosingSymbol(name.SpanStart, cancellationToken);
-                    var sourceType = enclosing as INamedTypeSymbol ?? enclosing?.ContainingType;
+                    var sourceType = GetArchitectureReferenceOwner(model, name, cancellationToken);
                     if (sourceType is null || targetType is null ||
                         SymbolEqualityComparer.Default.Equals(sourceType, targetType))
                     {
@@ -774,9 +815,23 @@ internal sealed partial class RoslynAnalysisService
         int maxCallers,
         int maxTests,
         int maxDependentProjects,
+        CancellationToken cancellationToken) =>
+        await GetAffectedSymbolsAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, maxContracts, maxImplementations, maxReferences, maxCallers, maxTests, maxDependentProjects, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetAffectedSymbolsAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        int maxContracts,
+        int maxImplementations,
+        int maxReferences,
+        int maxCallers,
+        int maxTests,
+        int maxDependentProjects,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(
             snapshot.Solution,
             symbolQuery,
@@ -853,14 +908,14 @@ internal sealed partial class RoslynAnalysisService
                 cancellationToken).ConfigureAwait(false);
             var item = new
             {
-                kinds = await ClassifyReferenceKindsAsync(symbol, location, cancellationToken).ConfigureAwait(false),
+                kinds = await ClassifyReferenceKindsAsync(snapshot, symbol, location, cancellationToken).ConfigureAwait(false),
                 location = await CreatePositionAsync(location.Document, location.Location, cancellationToken).ConfigureAwait(false),
                 enclosingSymbol = enclosing is null
                     ? null
                     : await DescribeSymbolAsync(enclosing, snapshot.Solution, cancellationToken).ConfigureAwait(false)
             };
 
-            if (IsTestProject(location.Document.Project))
+            if (IsTestProject(snapshot, location.Document.Project))
             {
                 if (testReferences.Count < testLimit)
                 {
@@ -902,14 +957,14 @@ internal sealed partial class RoslynAnalysisService
             {
                 projectId = project!.Id.Id,
                 project = project.Name,
-                isTestProject = IsTestProject(project)
+                isTestProject = IsTestProject(snapshot, project)
             })
             .OrderBy(project => project.project, StringComparer.Ordinal)
             .ToArray();
         var boundedDependentProjects = dependentProjects.Take(dependentProjectLimit).ToArray();
 
         var contractCount = contractSymbols.Distinct(SymbolEqualityComparer.Default).Count();
-        var productionReferenceCount = referenceLocations.Count(location => !IsTestProject(location.Document.Project));
+        var productionReferenceCount = referenceLocations.Count(location => !IsTestProject(snapshot, location.Document.Project));
         var testReferenceCount = referenceLocations.Length - productionReferenceCount;
         var sectionTruncation = new
         {
@@ -965,66 +1020,6 @@ internal sealed partial class RoslynAnalysisService
     private static object Wrap<T>(T data, int returned, bool truncated, WorkspaceSnapshot snapshot)
     {
         return new BoundedResult<T>(data, returned, truncated, snapshot.LoadedAt, snapshot.LoadDiagnostics);
-    }
-
-    private static IReadOnlyList<string> ReadTargetFrameworks(string? projectPath)
-    {
-        if (projectPath is null || !File.Exists(projectPath))
-        {
-            return [];
-        }
-
-        try
-        {
-            var document = XDocument.Load(projectPath, LoadOptions.None);
-            return document.Descendants()
-                .Where(element => element.Name.LocalName is "TargetFramework" or "TargetFrameworks")
-                .SelectMany(element => element.Value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        catch (IOException)
-        {
-            return [];
-        }
-        catch (System.Xml.XmlException)
-        {
-            return [];
-        }
-    }
-
-    private static IReadOnlyList<object> ReadPackageReferences(string? projectPath)
-    {
-        if (projectPath is null || !File.Exists(projectPath))
-        {
-            return [];
-        }
-
-        try
-        {
-            var document = XDocument.Load(projectPath, LoadOptions.None);
-            return document.Descendants()
-                .Where(element => element.Name.LocalName == "PackageReference")
-                .Select(element => (object)new
-                {
-                    id = element.Attribute("Include")?.Value ?? element.Attribute("Update")?.Value,
-                    version = element.Attribute("Version")?.Value ??
-                              element.Elements().FirstOrDefault(child => child.Name.LocalName == "Version")?.Value,
-                    privateAssets = element.Attribute("PrivateAssets")?.Value ??
-                                    element.Elements().FirstOrDefault(child => child.Name.LocalName == "PrivateAssets")?.Value
-                })
-                .Where(package => package.GetType().GetProperty("id")!.GetValue(package) is not null)
-                .OrderBy(package => package.GetType().GetProperty("id")!.GetValue(package)?.ToString(), StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-        }
-        catch (IOException)
-        {
-            return [];
-        }
-        catch (System.Xml.XmlException)
-        {
-            return [];
-        }
     }
 
     private static IReadOnlyList<IReadOnlyList<string>> FindProjectDependencyCycles(Solution solution)
@@ -1224,6 +1219,7 @@ internal sealed partial class RoslynAnalysisService
     }
 
     private static async Task<IReadOnlyList<string>> ClassifyReferenceKindsAsync(
+        WorkspaceSnapshot snapshot,
         ISymbol symbol,
         ReferenceLocation reference,
         CancellationToken cancellationToken)
@@ -1249,6 +1245,10 @@ internal sealed partial class RoslynAnalysisService
         else if (node.AncestorsAndSelf().OfType<AttributeSyntax>().Any())
         {
             kinds.Add("attribute");
+        }
+        else if (model is not null && GetReferenceAccessKind(node, model, reference.Location.SourceSpan, cancellationToken) is { } access)
+        {
+            kinds.Add(access);
         }
         else if (node.AncestorsAndSelf().OfType<ObjectCreationExpressionSyntax>().Any())
         {
@@ -1278,38 +1278,6 @@ internal sealed partial class RoslynAnalysisService
         {
             kinds.Add("xml_doc");
         }
-        else if (node.AncestorsAndSelf().OfType<AssignmentExpressionSyntax>().FirstOrDefault() is { } assignment &&
-                 assignment.Left.Span.Contains(node.Span))
-        {
-            if (symbol is IEventSymbol && assignment.IsKind(SyntaxKind.AddAssignmentExpression))
-            {
-                kinds.Add("event_subscribe");
-            }
-            else if (symbol is IEventSymbol && assignment.IsKind(SyntaxKind.SubtractAssignmentExpression))
-            {
-                kinds.Add("event_unsubscribe");
-            }
-            else if (assignment.IsKind(SyntaxKind.SimpleAssignmentExpression))
-            {
-                kinds.Add("write");
-            }
-            else
-            {
-                kinds.Add("readwrite");
-            }
-        }
-        else if (node.Parent is ArgumentSyntax argument && argument.RefKindKeyword.Kind() is SyntaxKind.RefKeyword)
-        {
-            kinds.Add("readwrite");
-        }
-        else if (node.Parent is ArgumentSyntax { RefKindKeyword.RawKind: (int)SyntaxKind.OutKeyword })
-        {
-            kinds.Add("write");
-        }
-        else if (node.AncestorsAndSelf().Any(ancestor => ancestor is PrefixUnaryExpressionSyntax or PostfixUnaryExpressionSyntax))
-        {
-            kinds.Add("readwrite");
-        }
         else if (symbol is IMethodSymbol && invocation is not null)
         {
             kinds.Add("invocation");
@@ -1329,7 +1297,7 @@ internal sealed partial class RoslynAnalysisService
             kinds.Add("dependency_injection_registration");
         }
 
-        if (IsTestProject(reference.Document.Project))
+        if (IsTestProject(snapshot, reference.Document.Project))
         {
             kinds.Add("test_reference");
         }
@@ -1337,26 +1305,118 @@ internal sealed partial class RoslynAnalysisService
         return kinds.Distinct(StringComparer.Ordinal).ToArray();
     }
 
+    private static string? GetReferenceAccessKind(
+        SyntaxNode node, SemanticModel model, Microsoft.CodeAnalysis.Text.TextSpan span, CancellationToken cancellationToken)
+    {
+        foreach (var syntax in node.AncestorsAndSelf().OfType<ExpressionSyntax>())
+        {
+            var operation = model.GetOperation(syntax, cancellationToken);
+            if (operation is not (IMemberReferenceOperation or ILocalReferenceOperation or IParameterReferenceOperation))
+            {
+                continue;
+            }
+
+            // A receiver or index is a separate operation inside the assignment target.
+            var name = syntax is MemberAccessExpressionSyntax member ? member.Name : syntax;
+            if (!name.Span.Contains(span))
+            {
+                continue;
+            }
+
+            while (operation.Parent is IParenthesizedOperation or ITupleOperation or IDeclarationExpressionOperation)
+            {
+                operation = operation.Parent;
+            }
+
+            return operation.Parent switch
+            {
+                IEventAssignmentOperation assignment when assignment.EventReference == operation =>
+                    assignment.Adds ? "event_subscribe" : "event_unsubscribe",
+                IAssignmentOperation assignment when assignment.Target == operation =>
+                    assignment is ISimpleAssignmentOperation or IDeconstructionAssignmentOperation ? "write" : "readwrite",
+                IIncrementOrDecrementOperation increment when increment.Target == operation => "readwrite",
+                IArgumentOperation { Parameter.RefKind: RefKind.Ref } => "readwrite",
+                IArgumentOperation { Parameter.RefKind: RefKind.Out } => "write",
+                _ => null
+            };
+        }
+
+        return null;
+    }
+
     private static async Task<string> ClassifyTypeUsageAsync(
-        ReferenceLocation reference,
-        CancellationToken cancellationToken)
+        ISymbol type, ReferenceLocation reference, CancellationToken cancellationToken)
     {
         var root = await reference.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
-        var node = root?.FindNode(reference.Location.SourceSpan, getInnermostNodeForTie: true);
-        if (node?.AncestorsAndSelf().OfType<ObjectCreationExpressionSyntax>().Any() == true)
+        var model = await reference.Document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+        var span = reference.Location.SourceSpan;
+        var node = root?.FindNode(span, getInnermostNodeForTie: true);
+        if (node is null || model is null)
+        {
+            return "type-reference";
+        }
+
+        if (node.Ancestors().OfType<ObjectCreationExpressionSyntax>().Any(creation => creation.Type.Span.Contains(span)))
         {
             return "construction";
         }
 
-        var invocation = node?.AncestorsAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
-        if (invocation?.Expression.ToString().Contains("Add", StringComparison.Ordinal) == true)
+        foreach (var syntax in node.Ancestors().OfType<InvocationExpressionSyntax>())
         {
-            return "di-registration-candidate";
+            if (model.GetOperation(syntax, cancellationToken) is not IInvocationOperation invocation ||
+                !TryClassifyDiMethod(invocation.TargetMethod, out var lifetime, out var confidence) ||
+                lifetime == "unknown" && confidence != "compiler-bound-framework")
+            {
+                continue;
+            }
+
+            var registration = GetDiRegistrationTypes(invocation, confidence);
+            var genericName = syntax.Expression switch
+            {
+                GenericNameSyntax name => name,
+                MemberAccessExpressionSyntax { Name: GenericNameSyntax name } => name,
+                MemberBindingExpressionSyntax { Name: GenericNameSyntax name } => name,
+                _ => null
+            };
+            var inRegistrationType = genericName?.TypeArgumentList.Span.Contains(span) == true ||
+                invocation.Arguments.Any(argument => argument.Syntax.Span.Contains(span) && GetTypeOfArgument(argument) is not null);
+            if (inRegistrationType && (SymbolEqualityComparer.Default.Equals(type, registration.Service?.OriginalDefinition) ||
+                SymbolEqualityComparer.Default.Equals(type, registration.Implementation?.OriginalDefinition)))
+            {
+                return "di-registration-candidate";
+            }
         }
 
-        if (node?.AncestorsAndSelf().Any(ancestor => ancestor is ParameterSyntax or PropertyDeclarationSyntax or MethodDeclarationSyntax) == true)
+        foreach (var ancestor in node.Ancestors())
         {
-            return "api-signature";
+            var declaration = ancestor switch
+            {
+                ParameterSyntax parameter when parameter.Type?.Span.Contains(span) == true => parameter.Parent?.Parent,
+                MethodDeclarationSyntax method when method.ReturnType.Span.Contains(span) => method,
+                PropertyDeclarationSyntax property when property.Type.Span.Contains(span) => property,
+                IndexerDeclarationSyntax indexer when indexer.Type.Span.Contains(span) => indexer,
+                DelegateDeclarationSyntax @delegate when @delegate.ReturnType.Span.Contains(span) => @delegate,
+                OperatorDeclarationSyntax @operator when @operator.ReturnType.Span.Contains(span) => @operator,
+                ConversionOperatorDeclarationSyntax conversion when conversion.Type.Span.Contains(span) => conversion,
+                EventDeclarationSyntax @event when @event.Type.Span.Contains(span) => @event,
+                VariableDeclarationSyntax variable when variable.Type.Span.Contains(span) &&
+                    variable.Parent is BaseFieldDeclarationSyntax => variable.Variables.FirstOrDefault(),
+                BaseListSyntax baseList => baseList.Parent,
+                TypeParameterConstraintClauseSyntax constraint => constraint.Parent,
+                _ => null
+            };
+            if (declaration is not null && model.GetDeclaredSymbol(declaration, cancellationToken) is { } member)
+            {
+                for (ISymbol? current = member; current is not null; current = current.ContainingType)
+                {
+                    if (!IsPublicApiAccessibility(current.DeclaredAccessibility))
+                    {
+                        return "type-reference";
+                    }
+                }
+
+                return "api-signature";
+            }
         }
 
         return "type-reference";
@@ -1399,11 +1459,10 @@ internal sealed partial class RoslynAnalysisService
     private static void EnqueueIfNew(
         ISymbol symbol,
         int depth,
-        ISet<string> visited,
+        ISet<ISymbol> visited,
         Queue<(ISymbol Symbol, int Depth)> queue)
     {
-        var id = SymbolResolver.GetStableId(symbol);
-        if (visited.Add(id))
+        if (visited.Add(symbol))
         {
             queue.Enqueue((symbol, depth));
         }

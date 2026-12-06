@@ -25,16 +25,22 @@ function Remove-OwnedRegistration
     }
 
     $commandName = if ($Client -eq 'Codex') { 'codex' } else { 'claude' }
-    $command = Find-ClientCommand -Name $commandName
+    $lookupArguments = @(Get-ClientRegistrationArguments -Client $Client)
+    $command = $null
+    foreach ($candidate in (Get-ClientCommands -Name $commandName))
+    {
+        $command = $candidate
+        $lookup = Invoke-ClientCommand -Command $command -Arguments $lookupArguments -UseUserScope
+        if (-not $lookup.LaunchFailed) { break }
+    }
     if ($null -eq $command)
     {
         return "$commandName was not found on PATH or in its default Windows installation locations."
     }
 
-    $lookupArguments = @(Get-ClientRegistrationArguments -Client $Client)
     for ($attempt = 1; $attempt -le 3; $attempt++)
     {
-        $lookup = Invoke-ClientCommand -Command $command -Arguments $lookupArguments -UseUserScope
+        if ($attempt -gt 1) { $lookup = Invoke-ClientCommand -Command $command -Arguments $lookupArguments -UseUserScope }
         if (Test-ClientRegistrationAbsent -Result $lookup) { return }
         if ($lookup.ExitCode -ne 0)
         {

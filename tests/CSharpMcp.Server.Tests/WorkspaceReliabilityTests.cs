@@ -834,6 +834,46 @@ public sealed class WorkspaceReliabilityTests : IDisposable
         Assert.NotNull((await GetCompilationAsync(refreshed, "App", timeout.Token)).GetTypeByMetadataName("Library.Component"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CreatingAConditionalExternalProjectReferenceRefreshesTheWorkspace(bool importedItemGroup)
+    {
+        var app = CreateProject("App", "public sealed class Consumer { }", importedItemGroup ? """
+            <Import Project="References.props" />
+            """ : """
+            <PropertyGroup><SiblingProject>../Library/Library.csproj</SiblingProject></PropertyGroup>
+            <ItemGroup><ProjectReference Include="$(SiblingProject)" Condition="Exists('$(SiblingProject)')" /></ItemGroup>
+            """);
+        if (importedItemGroup)
+        {
+            File.WriteAllText(Path.Combine(root, "App", "References.props"), """
+                <Project>
+                  <PropertyGroup><SiblingProject>../Library/Library.csproj</SiblingProject></PropertyGroup>
+                  <ItemGroup Condition="Exists('$(SiblingProject)')">
+                    <ProjectReference Include="$(SiblingProject)" />
+                  </ItemGroup>
+                </Project>
+                """);
+        }
+
+        using var cache = CreateWorkspaceCache();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var initial = await cache.GetHealthAsync(app, timeout.Token);
+        Assert.Single(initial.Snapshot.Solution.Projects);
+        Assert.Empty(initial.Snapshot.LoadDiagnostics);
+        Assert.Same(initial.Snapshot, await cache.GetSnapshotAsync(app, timeout.Token));
+
+        CreateProject("Library", "namespace Library; public sealed class Component { }");
+        var refreshed = await cache.GetHealthAsync(app, timeout.Token);
+
+        Assert.True(refreshed.ReloadedForThisCheck);
+        Assert.Equal(initial.ReloadCount + 1, refreshed.ReloadCount);
+        Assert.Equal(2, refreshed.Snapshot.Solution.ProjectIds.Count);
+        Assert.NotNull((await GetCompilationAsync(refreshed.Snapshot, "App", timeout.Token))
+            .GetTypeByMetadataName("Library.Component"));
+    }
+
     [Fact]
     public async Task WindowsProjectLoadsWithAnUppercaseExtension()
     {

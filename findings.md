@@ -1,110 +1,144 @@
 # RoslynMCP reliability findings
 
-Review baseline `a7e2b0f` on Windows with .NET SDK 10.0.303. Each finding identifies the affected behavior, the evidence available, and a focused regression check.
+Reviewed revision `be9fb0b` on Windows with .NET SDK 10.0.303. Priorities reflect the effect on callers. Reproductions used temporary workspaces and the MCP stdio interface unless otherwise stated.
 
-## High priority
+## P1 · Resolved
 
-### Signature previews can approve a patch that breaks another project
+All four regression cases reproduced before the fixes. The full `scripts/Test-CSharpMcp.ps1` verification passed afterward, including all 162 .NET tests.
 
-**Reproduced over MCP.** Two projects compiled one linked file under different symbols. Its shared call bound to `Alpha.Service.Compute` in one project and `Beta.Service.Compute` in the other. Adding a parameter to the Alpha method returned `hasPotentialConflict=false` and no introduced diagnostics. Applying the returned edits to the temporary shared file caused `CS1739` in Beta because its method has no parameter named `extra`.
+### A rename preview can silently change behavior in an independent linked project
 
-The preview validates the in-memory changes in edited projects and their dependents. It emits edits for a physical file without first applying that final patch to every project that compiles the file. Build the final physical edits into each linked document's context before checking bindings and compiler diagnostics. Test linked projects without a project-reference edge between them. [Diagnostic scope](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L410) · [Physical edit grouping](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L947) · [Existing linked rename test](tests/CSharpMcp.Server.Tests/RefactorPreviewReliabilityTests.cs#L532)
+**Fixed.** A shared file called `Compute()` and bound to `Alpha.Service.Compute` in one project and `Beta.Service.Compute` in another. The preview previously missed that applying Alpha's rename changed the second project's binding to `Beta.Service.Calculate` and still compiled. Rename validation now compares bindings in affected project contexts before and after applying the physical patch. Regression tests cover both method and property rebinding. [Binding validation](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L226) · [Linked rename regression](tests/CSharpMcp.Server.Tests/RefactorPreviewReliabilityTests.cs#L608)
 
-### External project references can remain missing from a cached workspace
+### Activating a conditional external project reference can leave the workspace stale
 
-**Reproduced over MCP.** An SDK-style project used `ProjectReference` with an external wildcard. With an empty match set, the initial health check returned one project and one load. Adding and restoring a matching project outside the workspace kept the cache at one project and one load. A subsequent edit to an existing source file caused a reload and the health check reported two projects with zero load diagnostics. Dependency and symbol queries can therefore omit a newly added project indefinitely while the original workspace stays quiet.
+**Fixed.** A project's `ProjectReference` used a property-expanded sibling path and an `Exists(...)` condition. Creating the sibling project previously left the cache stale until the original project changed. The cache now stamps the evaluated reference path while it is absent and reloads when the file appears. Regression tests cover a condition on the reference and an imported item-group condition. [Evaluated inputs](src/CSharpMcp.Server/Workspace/EvaluatedProjectImports.cs#L82) · [Conditional reference regression](tests/CSharpMcp.Server.Tests/WorkspaceReliabilityTests.cs#L840)
 
-The pre-load graph walk handles literal `ProjectReference` paths. Evaluated glob monitoring includes `Compile` and `AdditionalFiles`, so a new match for an external `ProjectReference` wildcard has no watcher or stamp when no existing project brings that directory into scope. Track the evaluated reference globs and test the transition from zero matches to one. [Declared references](src/CSharpMcp.Server/Workspace/SolutionWorkspaceCache.cs#L546) · [Evaluated globs](src/CSharpMcp.Server/Workspace/EvaluatedProjectImports.cs#L81) · [Watch roots](src/CSharpMcp.Server/Workspace/SolutionWorkspaceCache.cs#L578)
+## P2 · Resolved
 
-### Ordinary changes can skip verification in GitHub Actions
+The full `scripts/Test-CSharpMcp.ps1` verification passed all 186 .NET tests, including 24 added cases. The installer definition compiled locally and the SDK host-selection fixture passed. The clean-profile installer smoke test is configured in CI and was outside the local run.
 
-**Verified by workflow inspection.** The only tracked workflow runs on pushes to `main` and manual dispatch. The release script returns `skip` when the current version already has both uploaded assets. In that case the workflow skips the build step, which is the only step that runs the repository verification script. Consequently, PRs and ordinary changes under an already published version lack a repository-defined CI run of the build, analyzers, and tests. Separate CI verification from the publish decision and exercise both an unchanged-version push and a pull request. [Workflow triggers](.github/workflows/publish-installer.yml#L3) · [Build gate](.github/workflows/publish-installer.yml#L57) · [Skip decision](scripts/Publish-InstallerRelease.ps1#L104) · [Build verification](scripts/Build-Installer.ps1#L123)
+### JSON API comparisons miss public delegate signature changes
 
-### JSON API comparisons label new abstract contract members as non-breaking
+**Fixed.** JSON baselines now record public delegate return types, parameter types, and passing modes. Legacy baselines continue to compare the fields they captured. Regressions change the return type, parameter type, and parameter passing mode independently. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1051)
 
-**Reproduced over MCP.** A JSON baseline contained an interface with one method. Adding a second abstract method to the existing interface returned `added / NonBreaking`, even though existing implementers must now implement it. The structured comparison assigns this severity to every addition. Distinguish added obligations on existing contracts from compatible additions such as default interface implementations and members on newly added types. Add cases for interfaces and abstract base classes. [Addition classification](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Advanced.cs#L121) · [Stored abstract modifier](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Advanced.cs#L650)
+### A project-scoped API comparison reports other projects' APIs as removed
 
-## Medium priority
+**Fixed.** The API comparison now scopes both sides to the selected project and its assemblies. A regression selects project A from an unchanged two-project baseline and checks the scoped totals and empty change set. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1070)
 
-### Persisting trust can overwrite every previous root after one malformed entry
+### The conditional matrix cannot preserve the evaluated build's defines
 
-**Reproduced against the trust store.** A temporary file held a valid root and a root containing an invalid character. A persistent grant returned `Persisted=true` and replaced the file with a single entry, dropping the prior valid root. The mutation path passes `requireAvailable: true`, but the exception handler still converts malformed content into an empty set. Keep the existing file when a mutation cannot parse it and report a repairable error. Extend the malformed-store test to check that a persistent grant leaves the original bytes intact. [Read and mutation paths](src/CSharpMcp.Server/Workspace/SolutionTrustStore.cs#L147) · [Existing malformed-store test](tests/CSharpMcp.Server.Tests/RoslynAnalysisServiceTests.cs#L1094)
+**Fixed.** Set `includeEvaluatedSymbols` to keep the evaluated build's defines and add each explicit symbol set. The regression exercises Debug and Release with configuration, framework, project, and explicit symbols. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1089)
 
-### An unusable PATH entry prevents trying an installed CLI
+### Persisting trust can discard valid roots when one entry is malformed
 
-**Verified by control-flow inspection.** Command discovery returns the first application or script on PATH before checking Windows install locations. Registration retries the selected command, and uninstall also reuses it. If an old npm shim remains on PATH after its target was moved or deleted, both operations can fail even with a working native installation. Distinguish a launch failure or positively identified broken shim from a client lookup that ran and returned an ambiguous result. Add a fixture with a broken PATH shim and a working default installation. [Command selection](scripts/CSharpMcpClientRegistration.ps1#L1) · [Registration retry](scripts/Register-CSharpMcpClients.ps1#L105) · [Uninstall retry](scripts/Unregister-CSharpMcpClients.ps1#L26)
+**Fixed.** Persistent grants and revocations now fail on malformed content and preserve the original bytes. The regression checks both mutations and session trust. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynAnalysisServiceTests.cs#L1109)
+
+### A context bundle can return sections from another workspace snapshot
+
+**Fixed.** Each section uses the snapshot captured for the bundle. The regression forces watcher activation during the first load and checks that every section has the bundle's timestamp. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1122)
+
+### Dependency metadata includes inactive packages and can miss imported frameworks
+
+**Fixed.** Overview and dependency results use framework and package metadata from the evaluated workspace. The regression checks an imported framework property and a package in an inactive item group. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1144)
+
+### Namespace dependency queries omit base-type references from top-level declarations
+
+**Fixed.** Namespace edges attribute base-type and interface references to the declared type. The regression checks both links in a top-level class header. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1180)
+
+### Extension discovery recommends methods from unrelated projects
+
+**Fixed.** Extension discovery uses the receiver project's compilation and checks accessibility. The regression includes a referenced extension, an inaccessible extension, and an extension from an unrelated project. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1195)
+
+### A stale client shim on PATH can block registration and cleanup
+
+**Fixed.** Registration and removal try the next client after a confirmed launch failure or missing npm entry point. The installer fixture checks both failure modes and exercises registration and cleanup through fallback installations. [Regression coverage](scripts/Test-InstallerAssets.ps1)
 
 ### Setup can request an SDK download when a compatible host is already on PATH
 
-**Verified by source inspection.** After checking two fixed install locations, the SDK prerequisite resolves a single `dotnet.exe` with `FileSearch` and probes it once. A runtime-only or incompatible host early on PATH can hide a compatible SDK in a later directory. Setup can request an unnecessary download and elevation, or stop on an offline machine. Probe each distinct host in search order as startup already does on Windows. Cover an earlier incompatible host followed by a compatible private SDK. [Setup SDK selection](installer/CSharpMCP.iss#L228) · [Runtime SDK selection](src/CSharpMcp.Server/Infrastructure/MsBuildBootstrap.cs#L74)
+**Fixed.** Setup probes distinct SDK hosts in order until one satisfies the SDK policy. A compiled Inno Setup fixture checks an incompatible PATH entry followed by a compatible host. [Regression coverage](scripts/Test-InstallerAssets.ps1#L152)
 
-### Reference classification can report ordinary reads as mutations
+### CI gates installer compilation on a release build
 
-**Reproduced over MCP.** A `readwrite` query returned the field read in `!enabled`. A `write` query returned the index read in `values[index] = 3`. The classifier treats every prefix or postfix unary expression as `readwrite` and classifies any reference inside an assignment target as a mutation of that symbol. This affects both `find_references` and the reference sections of `affected_symbols`. Classify the bound operation at the reference and test negation, increment, index arguments, and receiver references separately. [Reference classification](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L1281) · [Impact caller](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L848)
+**Fixed.** The read-only verification job compiles and smoke-tests the installer on pull requests and pushes to main. The release contract test checks the triggers and the unconditional package check. GitHub lists Inno Setup on the Windows Server 2025 runner. [Regression coverage](scripts/Test-ReleaseWorkflow.ps1) · [Windows runner inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md)
 
-### Type usage can label implementation references as API exposure or DI
+### Reference classification reports some reads as writes
 
-**Reproduced over MCP.** The tool labelled `typeof(Service)` inside a private method body as `api-signature` and the same expression passed to `List<Type>.Add` as `di-registration-candidate`. The classifier checks for a method ancestor or the text `Add`, without inspecting the signature span or binding the called method. Check signature spans, effective accessibility, and argument binding. Add cases for private method bodies and collection calls next to genuine registration and public signature cases. [Type classification](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L1340)
+**Fixed.** The reference classifier uses the bound operation to identify writes and distinguish receivers and index arguments from targets. The regression exercises reads, direct assignments, increments, and ref/out arguments through both reference and impact queries. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L235)
 
-### A call graph can lose a branch when local functions share a name
+### Type usage labels method bodies as API exposure or dependency injection
 
-**Reproduced over MCP.** Two methods each declared and called a local function named `Local`. The first local function called `One` and the second called `Two`. Querying their common caller produced two edges to the same reported ID, `M:Audit.Case.Local`, and the graph omitted the call to `Two`. Traversal keys its visited set by documentation ID, which collides for these two symbols. Use symbol identity within one graph and include the owning method and declaration location in the reported identity for local functions. [Graph traversal](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L225) · [Visited set](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L1399) · [Displayed identity](src/CSharpMcp.Server/Analysis/SymbolResolver.cs#L119)
+**Fixed.** Type usage identifies exposed signature positions and bound registration type arguments. The regression contrasts public and private signatures, an internal containing type, ordinary method bodies, a collection call, and a registration. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L273)
 
-### Inherited attributes ignore closer declarations
+### Call graphs can lose a branch when local functions share a name
 
-**Reproduced over MCP.** With an inherited attribute whose `AllowMultiple` value was false, the derived class declared its own value. The tool still reported it as inheriting the base value and reported both inherited values for the grandchild. The propagation loop tests `Inherited` and visits all descendants of every direct application. Resolve effective applications per target so the nearest single-use application wins. Keep a multi-use fixture to confirm cumulative inheritance still works. [Propagation loop](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Development.cs#L282) · [Attribute-usage check](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Development.cs#L370)
+**Fixed.** Call traversal tracks compiler symbols. Local-function IDs distinguish declaration positions and owners and can be queried again. The regression checks both branches and resolves each returned ID. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L310)
+
+### Inherited attributes ignore closer single-use declarations
+
+**Fixed.** Inheritance honors the nearest single-use application and preserves cumulative multi-use applications. Regressions cover derived classes and overriding methods. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L341)
 
 ### Construction options omit required members declared by base types
 
-**Reproduced over MCP.** A base class had a required `Name` property. Its derived class used an ordinary constructor and the tool returned an empty `requiredMembers` list. The lookup only enumerates members declared on the selected type. Include inherited required members and account for overrides and constructors marked `SetsRequiredMembers`. Use a derived-class fixture that cannot be constructed without setting a base property. [Required-member collection](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Development.cs#L540)
+**Fixed.** Construction options report inherited requirements, use the most-derived required override, and show each constructor's remaining requirements after `SetsRequiredMembers`. The regression checks an ordinary constructor and an annotated one. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L364)
 
 ### Signature-only source requests can include complete type bodies
 
-**Reproduced over MCP.** A class query with `includeBody=false` returned a method implementation from the class body. The signature-span helper recognizes some member bodies and falls back to the full span for types and several other declaration kinds. This can consume the text budget with implementation text. Compute declaration prefixes for supported syntax kinds and test type, record, and expression-bodied member declarations. [Source option](src/CSharpMcp.Server/Tools/RoslynTools.cs#L589) · [Signature span](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Development.cs#L620)
+**Fixed.** Signature-only excerpts stop before type and expression bodies. The regression checks a class, a positional record, a semicolon record, and an expression-bodied constructor. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L393)
 
-### Context bundle sections can describe different workspace snapshots
+### Test impact can exhaust its reference scan and still report a complete result
 
-**Concurrency risk from source inspection.** The bundle captures a snapshot for its outer metadata and then calls independent public analysis methods for its sections. Those methods reacquire the cache entry. If a file change triggers a reload between sections, their symbols and locations can come from different evaluations while the bundle reports the original load time and diagnostics. Pass the original snapshot into the section queries and add a test that invalidates the workspace between two sections. [Bundle orchestration](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Advanced.cs#L526) · [Section snapshot lookup](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L86) · [Cache reload decision](src/CSharpMcp.Server/Workspace/SolutionWorkspaceCache.cs#L367)
+**Fixed.** Test impact reports when a per-symbol reference limit omits results, even with an empty test list. The regression checks the exact cap and the first reference beyond it. [Regression coverage](tests/CSharpMcp.Server.Tests/SemanticReliabilityTests.cs#L411)
 
-### Test impact can silently stop scanning references before it reaches any tests
+### Test-project classification ignores evaluated MSBuild properties
 
-**Verified by source inspection.** For each symbol, the traversal checks at most 2,000 reference locations and never records whether it reached that cap. If those locations are in production code and a test lies later in the reference stream, the result can be empty, with `truncated=false` after the queue drains. Count one look-ahead location and propagate caps to the result, so consumers can tell an incomplete scan from an empty impact set. Add a fixture where a qualifying caller appears beyond the reference cap. [Reference cap](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L1256) · [Result metadata](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L1303)
+**Fixed.** Classification uses evaluated test properties and active package references. The regression checks a test property supplied by an import and an inactive test package in a production project. [Regression coverage](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1144)
 
-### Test-project classification uses unevaluated project XML
+## P3 · Resolved
 
-**Verified by source inspection.** The detector reads literal properties and package references directly from the project file. A project with `IsTestProject=true` set by imported build files can be treated as production whenever its name and direct package references fail the heuristics. It can also be classified as a test because a test package is present under a condition that is false for the selected configuration. The same classification affects test impact, unused symbols, reference kinds, and API enumeration. Prefer the evaluated test-project property and use name heuristics only when that evaluation is unavailable. Test an imported property and a package under a false condition. [Project classification](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.MethodAudit.cs#L669) · [Test impact](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Preview.cs#L1269) · [API filtering](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Advanced.cs#L49)
+The final `scripts/Test-CSharpMcp.ps1` run passed all 197 .NET tests, including 11 new cases. A focused run passed with `CSHARPMCP_TOOL_GROUPS=all` in the parent environment. A compiled installer supplied the product version for a local startup check, which also verified that a mismatched version is rejected.
 
-## Low priority
+### The last generator-inventory page can still report truncation
+
+**Fixed.** The cursor and `truncated` flag now use the number of documents remaining after the current page. The regression checks first-page continuation and final-page completion. [Generator pagination regression](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1222)
+
+### Call and reference queries can claim truncation when all matches fit
+
+**Fixed.** Call hierarchy looks for an additional edge within the requested depth, and reference queries count only declarations admitted by the role filter. Regressions cover exact limits, omitted edges, and filtered declarations. [Call hierarchy regression](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1258) · [Reference filter regression](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1282)
+
+### JSON API comparisons omit public constants and optional defaults
+
+**Fixed.** The API surface captures typed values and reports constant and optional-default changes separately from signature changes. The regression covers numeric and null values, signed zero, and baselines created before the values were recorded. [API value regression](tests/CSharpMcp.Server.Tests/RoslynToolReliabilityTests.cs#L1292)
 
 ### MCP initialization reports a fixed release version
 
-**Observed over MCP.** The current build initialized with `serverInfo.version` set to `2.0.0`, while the repository release version is `2.5.0`. Setup passes the release version to the build, but the protocol reply uses a string literal. Clients and support logs can identify the wrong release. Use the build's version metadata and assert agreement in the installed-server startup test. [Protocol version field](src/CSharpMcp.Server/Program.cs#L47) · [Build version](scripts/Build-Installer.ps1#L142) · [Package startup assertion](scripts/Test-InstallerPackage.ps1#L68)
+**Fixed.** Initialization uses the server assembly's build version, with the repository `VERSION` file supplying the default. The stdio test compares protocol and assembly versions, and the installer smoke check compares the reported version with the installer's product metadata. [Stdio version regression](tests/CSharpMcp.Server.Tests/McpProtocolIntegrationTests.cs#L319) · [Installer startup check](scripts/Test-InstallerPackage.ps1#L29)
 
 ### The diagnostics-delta test waits a fixed time for a watcher event
 
-**Flake risk from test inspection.** The test appends broken source, sleeps for 500 ms, and asserts against the next diagnostics-delta response. A busy runner can deliver the workspace watcher event after that sleep. The normal cache path only stamps source documents that are outside watcher coverage, so this fixture depends on event delivery. Wait for a bounded, observable cache reload before collecting the delta, as the lifecycle tests do for watcher-dependent assertions. [Fixed wait](tests/CSharpMcp.Server.Tests/RoslynAnalysisServiceTests.cs#L573) · [Source monitoring](src/CSharpMcp.Server/Workspace/SolutionWorkspaceCache.cs#L687) · [Bounded polling helper](tests/CSharpMcp.Server.Tests/WorkspaceReliabilityTests.cs#L911)
+**Fixed.** The test polls the workspace under a deadline until the edited declaration appears, then requests the delta and checks the introduced compiler error. [Diagnostics-delta regression](tests/CSharpMcp.Server.Tests/RoslynAnalysisServiceTests.cs#L574)
 
-### Default-catalog integration test inherits the developer's feature profile
+### The default-catalog integration test inherits the shell's tool profile
 
-**Reproduced in the test runner.** `StdioClientNegotiatesMcp2AndReceivesStructuredTools` passed with `CSHARPMCP_TOOL_GROUPS` unset. Setting it to `all` failed at the catalog-size assertion, with 34 tools where it expected 32. The fixture only overrides the log directory, so a valid setting in the shell changes the child's catalog. Give default-profile fixtures an explicit feature setting and preserve the separate all-profile fixture. [Child environment and assertion](tests/CSharpMcp.Server.Tests/McpProtocolIntegrationTests.cs#L322) · [Profile selection](src/CSharpMcp.Server/Tools/ToolCatalogProfile.cs#L25)
+**Fixed.** The default-catalog fixture gives the child an explicit default profile. It passed with `CSHARPMCP_TOOL_GROUPS=all` in the parent, and the separate all-profile fixture still verified the optional tools. [Default-profile regression](tests/CSharpMcp.Server.Tests/McpProtocolIntegrationTests.cs#L319) · [All-profile fixture](tests/CSharpMcp.Server.Tests/McpProtocolIntegrationTests.cs#L96)
 
-### Some queries claim truncation when their complete result fits
+## Review coverage and verification
 
-**Reproduced over MCP.** A one-edge call graph queried with depth one and a one-result limit reported `truncated=true`. The pending node was already at the depth limit. A filtered reference query reported truncation even though it returned every matching reference; the calculation counted the declaration because `includeDeclarations=true`, even though the role filter excluded declarations. A caller cannot reliably decide whether to increase the limit. Test exact-limit responses and only set the flag when a matching result was omitted. [Call graph result](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L287) · [Reference filter and result](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.cs#L164)
-
-## Review coverage
-
-The tracked-file inventory contains 157 files. The audit combined a text scan across the inventory, code-path review, the repository verification suite, and focused experiments using temporary workspaces and state files.
+The scan covered all 158 tracked files, including the previous report. The focused run used temporary workspaces and inspected tool outputs, compiler bindings, and build results.
 
 | Area | Files | Review focus |
 | --- | ---: | --- |
-| Server code and project | 23 | Startup, tool contracts, workspace lifetimes, file invalidation, symbol resolution, semantic classifiers, previews, diagnostics, and result bounds |
-| .NET tests and project | 10 | Fixture isolation, timing, process cleanup, catalog coverage, and regression cases |
-| PowerShell scripts | 11 | Build, installer smoke and assets, client discovery, registration ownership, recovery, release publishing, and skill validation |
-| Inno Setup and CI workflow | 2 | SDK prerequisite, packaged files, post-install and uninstall hooks, and verification gates |
-| Canonical skills and manifests | 68 | Tool names, metadata, invocation guidance, and coverage against the catalog |
-| Claude adapters | 34 | Canonical references, frontmatter, and tool names |
-| Repository docs and build configuration | 9 | Solution and project settings, pinned SDK and packages, release version, build tool manifest, and local documentation links |
-| **Total** | **157** | |
+| Server code and project | 23 | Startup, protocol contracts, workspace lifetime and refresh, symbol binding, analysis, refactor previews, diagnostics, and pagination |
+| .NET tests and project | 10 | Fixtures, environment isolation, timeouts, process lifecycle, tool coverage, and regressions |
+| PowerShell scripts | 11 | Build, install, client discovery, registration ownership, recovery, release publishing, and validation |
+| Inno Setup and GitHub Actions | 2 | SDK prerequisite, packaged files, post-install hooks, CI and release gates |
+| Canonical skills and manifests | 68 | Frontmatter, tool names, dependencies, and invocation guidance |
+| Claude adapters | 34 | Frontmatter, canonical references, and tool names |
+| Repository docs, build configuration, and prior report | 10 | Solution and dependency settings, SDK pin, build tooling, README, and previous findings |
+| **Total** | **158** | |
 
-`scripts/Test-CSharpMcp.ps1` passed with installer asset, release, and skill contract checks followed by all 153 .NET tests. All 34 advertised tools had matching skill assets and test coverage markers. The focused feature-profile run intentionally changed one process environment setting and reproduced the failure described above. Installer execution in a clean Windows profile and live release publishing were outside this verification run.
+At the review baseline, `scripts/Test-CSharpMcp.ps1` passed with installer asset checks in PowerShell and Windows PowerShell, release and skill contract checks, a clean analyzer and build pass, and all 158 .NET tests. The targeted all-profile run returned 34 tools where the default-catalog fixture expected 32. Live release publishing and a clean-profile installer run were outside this review.
+
+### Findings addressed since the prior report
+
+Revision `be9fb0b` adds pull-request and same-version repository verification, watches external `ProjectReference` globs, flags new abstract members on existing JSON-baseline contracts as breaking, and projects signature edits into linked project contexts. The first two findings in this report cover separate linked rename and inactive project-reference cases. [Verification job](.github/workflows/publish-installer.yml#L14) · [Project-reference globs](src/CSharpMcp.Server/Workspace/EvaluatedProjectImports.cs#L101) · [Abstract additions](src/CSharpMcp.Server/Analysis/RoslynAnalysisService.Advanced.cs#L135) · [Linked signature regression](tests/CSharpMcp.Server.Tests/RefactorPreviewReliabilityTests.cs#L652)

@@ -1,16 +1,46 @@
 # RoslynMCP
 
-RoslynMCP (CSharpMCP) is a read-only Model Context Protocol server that gives coding agents compiler-accurate C# solution intelligence through Roslyn and `MSBuildWorkspace`.
+RoslynMCP gives coding agents compiler-backed answers about C# solutions. It runs locally over standard input and output (stdio) as a Model Context Protocol (MCP) server you register as `csharp_roslyn` in Codex, Claude Code, or OpenCode. Roslyn and `MSBuildWorkspace` load the project graph so an agent can resolve C# symbols, trace their uses across projects, and check its edits against the loaded solution.
 
-The design deliberately separates responsibilities:
+## Why use RoslynMCP with a coding agent?
 
-- Roslyn loads the real solution/project graph and answers compile-time semantic questions.
-- MCP exposes small, bounded, structured results to Codex over standard input/output.
-- Codex still edits files normally and runs the repository's authoritative builds and tests.
+| What the agent needs to decide | How RoslynMCP helps |
+| --- | --- |
+| Which code should I inspect? | `solution_overview` maps projects and target frameworks. `invocation_binding` identifies the overload selected at a call site, and `symbol_source` retrieves just the relevant declarations. |
+| Where should I start debugging? | `resolve_stack_trace` maps .NET stack frames back to source, including async methods. `call_hierarchy` follows compiler-bound callers and callees from that starting point. |
+| What else needs to change? | `find_references` follows a specific symbol across loaded projects. `implementation_map` and `affected_symbols` surface implementations, callers, and tests to review before changing a contract. |
+| What will the refactor touch? | `rename_preview` computes a rename or supported signature change in memory and shows proposed edits, conflicts, and introduced diagnostics for review. |
+| What should I verify after editing? | `diagnostics_delta` compares compiler and analyzer diagnostics with a pre-edit baseline. `test_impact` traces static references to candidate tests for the agent to run. |
 
-Text search is fast, universal, and often the right first move. It is not a semantic impact analysis. In a large codebase, the same name can identify unrelated symbols; an interface call may dispatch to many implementations; generated code may not exist in the repository; dependency injection can hide construction; conditional compilation can change declarations; reflection and configuration can bypass static references. An agent that sees matching lines may sound confident while missing the actual program.
+The agent gets symbol IDs, source locations, and bounded excerpts where available. It can open the files that support its decision and narrow or page truncated results. Use `workspace_health` to check skipped projects and the evaluated configuration when coverage matters. `source_generator_inventory` and `conditional_compilation_matrix` help investigate generated code and build-specific branches.
 
-Codex and Claude benefit from a layered code-intelligence service that returns compiler- or parser-backed facts with source locations, confidence, configuration, and freshness. The model should use those facts to reason—not pretend it derived them from raw text. This is preferable to embedding an entire solution or relying only on text search. It resolves overloads, namespaces, generic symbols, interface implementations, partial types, compiler diagnostics, and project references while keeping model context bounded. It does not claim to resolve runtime reflection, convention-only dependency injection, dynamically loaded assemblies, external configuration, database behavior, or distributed routing.
+Analysis is read-only, including refactor previews. The coding agent applies changes and runs the repository's normal build and tests. Use text search alongside semantic queries to find references in configuration and string literals. Behavior that depends on reflection or convention-based registration may also need runtime checks.
+
+## Get started
+
+- On Windows, download the x64 installer from GitHub Releases. Setup can register `csharp_roslyn` with Codex and Claude Code and install their Agent Skills. [GitHub Releases](https://github.com/taskscape/RoslynMCP/releases) · [Windows installer details](#windows-installer)
+- From a checkout, build the Release server and follow your client's registration instructions. [Build and test](#build-and-test) · [Codex](#connect-codex) · [Claude Code](#connect-claude-code) · [OpenCode](#connect-opencode)
+
+Before the first query, grant session trust with `trust_solution` for a repository you've reviewed. Loading a workspace evaluates repository MSBuild files and can load analyzers and source generators. Start with `workspace_health` and `solution_overview` to see which projects and configuration Roslyn loaded.
+
+### Example agent workflow
+
+Replace the solution path and method names with values from your repository. For an interface rename, try this prompt after granting trust.
+
+```text
+Use csharp_roslyn in C:\repo\MyApp\MyApp.sln to rename
+IOrderService.PlaceOrderAsync to SubmitOrderAsync.
+
+Check workspace_health for skipped projects or load failures that affect the rename.
+Before editing, use affected_symbols to find implementations and callers and
+test_impact to identify tests to run. Review the rename_preview edits and conflicts,
+and capture a diagnostics_delta baseline with analyzers enabled.
+
+Apply the rename, compare diagnostics against the baseline, and run the normal
+build and relevant tests. In the summary, cite the affected projects and call sites.
+```
+
+For repeatable tool selection across sessions, install the Agent Skills or add workflow guidance to the target repository. [Agent Skills](#portable-agent-skills-for-codex-and-claude-code) · [Repository instructions](#recommended-repository-instructions)
 
 ## Projects
 
@@ -25,7 +55,7 @@ Package roles are documented in `Directory.Packages.props`. The server uses the 
 
 ## Build and test
 
-Run the complete verification process from PowerShell with one command:
+From the RoslynMCP checkout root, run the complete verification process in PowerShell.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-CSharpMcp.ps1
@@ -33,14 +63,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-CSharpMcp.ps1
 
 The script first proves that every exposed MCP tool has a valid canonical skill, Claude adapter, and OpenAI MCP dependency manifest. It validates installer registration with isolated client fixtures, including the Windows PowerShell 5.1 host used by Setup when launched from PowerShell 7 on Windows. It then restores NuGet packages and the checked-in ApiCompat tool, verifies formatting and analyzer rules, builds the complete solution in Release with one worker, and runs every Roslyn behavior and MCP stdio protocol test. It stops immediately and returns a non-zero exit code when any stage fails.
 
-The equivalent individual commands are:
+To restore, build, and test the Release solution directly, run these commands. The script above also runs the skill, installer, release workflow, and formatting checks.
 
 ```powershell
-cd C:\Projects\CSharpMCP
 dotnet restore .\CSharpMCP.slnx
 dotnet tool restore
-dotnet build .\CSharpMCP.slnx --no-restore -m:1 /p:BuildInParallel=false /p:UseSharedCompilation=false
-dotnet test .\CSharpMCP.slnx --no-build -m:1
+dotnet build .\CSharpMCP.slnx --configuration Release --no-restore -m:1 /p:BuildInParallel=false /p:UseSharedCompilation=false
+dotnet test .\CSharpMCP.slnx --configuration Release --no-build -m:1
 ```
 
 ## Windows installer
@@ -57,10 +86,10 @@ The build follows the established local Inno Setup pattern used by the other Tas
 
 Run the package smoke test in a clean Windows profile or VM. The test stops if the current user already has a CSharpMCP uninstall entry, protecting the existing installation.
 
-The generated installer is:
+The build names the installer using the value in [VERSION](VERSION). For example, version 2.5.0 produces the following file relative to the checkout root.
 
 ```text
-C:\Projects\CSharpMCP\installer\output\CSharpMCP-2.0.0-win-x64-Setup.exe
+installer\output\CSharpMCP-2.5.0-win-x64-Setup.exe
 ```
 
 Normal CSharpMCP installation uses `%LOCALAPPDATA%\Programs\CSharpMCP`. The application payload and client configuration remain per-user. Before files are installed or either client is registered, Setup checks every common `dotnet.exe` location for an SDK compatible with `global.json` (currently 10.0.302 with `latestPatch` roll-forward). If no compatible SDK is found, Setup:
@@ -89,10 +118,11 @@ The optional setup task **Enable optional API compatibility and architecture too
 
 The server carries its own .NET runtime, but Roslyn still needs the compatible SDK/MSBuild toolset installed by the prerequisite gate to evaluate SDK-style solutions. Private feeds, workloads, proprietary references, analyzers, and source-generator prerequisites remain repository-specific.
 
-For unattended installation:
+For an unattended install of the locally built package, run this from the checkout root.
 
 ```powershell
-.\installer\output\CSharpMCP-2.0.0-win-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+$version = (Get-Content -Raw -LiteralPath .\VERSION).Trim()
+& ".\installer\output\CSharpMCP-$version-win-x64-Setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
 Add `/TASKS="alltools"` to enable both optional tool groups. `/SKIPPOSTINSTALL=1` is reserved for package verification and installs files without copying skills or changing client registrations. Unattended deployment still requires an already elevated process or an interactive UAC response when the SDK is absent; `/VERYSILENT` cannot and should not bypass Windows elevation policy.
@@ -111,10 +141,10 @@ A complete public release is skipped. If the public installer is present and onl
 
 To publish a new version:
 
-1. Change `VERSION` to a new stable three-component value such as `2.1.0`.
+1. Change `VERSION` to a new stable three-component value such as `2.6.0`.
 2. Commit the version change together with the intended release source.
 3. Push that commit to `main`.
-4. Confirm that the `v2.1.0` GitHub Release contains both `CSharpMCP-2.1.0-win-x64-Setup.exe` and its `.sha256` manifest.
+4. Confirm that the `v2.6.0` GitHub Release contains both `CSharpMCP-2.6.0-win-x64-Setup.exe` and its `.sha256` manifest.
 
 The workflow uses only the repository-provided `GITHUB_TOKEN` with `contents: write`; no release secret is required. Run the release contract locally with:
 
@@ -163,50 +193,46 @@ Every advertised tool must be named by a `[ToolCoverage]` behavioral test. `McpC
 | `list_trusted_paths` | `SolutionTrustRequiresExplicitAuthorizationAndSupportsRevocation` |
 | `revoke_trust` | `SolutionTrustRequiresExplicitAuthorizationAndSupportsRevocation` |
 
-For a durable executable path, publish or build in Release:
-
-```powershell
-dotnet build .\CSharpMCP.slnx --configuration Release -m:1 /p:BuildInParallel=false /p:UseSharedCompilation=false
-```
-
 ## Connect Codex
 
 `AGENTS.md` instructions tell Codex when and why to use Roslyn, but they do not install or expose an MCP server. Register `csharp_roslyn` once on the Codex host, restart the active Codex client, and keep repository-specific usage rules in `AGENTS.md`.
 
 The Windows installer described above performs this registration automatically when `csharp_roslyn` is not already configured. The manual options below are primarily for source checkouts and custom deployments.
 
-Codex desktop, Codex CLI, and the IDE extension share MCP configuration when they use the same Codex host. The server is local and uses stdio, so it must be registered with a command and DLL path rather than an HTTP URL. See the [official Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp.md).
+Codex desktop, Codex CLI, and the IDE extension share MCP configuration when they use the same Codex host. The server uses stdio. Register the installed executable or use `dotnet` with the absolute path to the Release DLL. [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp.md)
 
 ### Prerequisites
 
-1. Install the .NET 10 SDK.
-2. Build and verify the Release server:
+1. Install a .NET SDK compatible with [global.json](global.json).
+2. From the RoslynMCP checkout root, build and verify the Release server.
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File C:\Projects\CSharpMCP\scripts\Test-CSharpMcp.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-CSharpMcp.ps1
    ```
 
-3. Confirm that this file exists:
+3. Confirm that the Release DLL exists. The configuration examples use `C:\repo\RoslynMCP` as the checkout path. Substitute your checkout's absolute path.
 
    ```text
-   C:\Projects\CSharpMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll
+   src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll
    ```
 
 ### Option 1: register with Codex CLI
 
-This is the simplest user-level installation and is shared with the desktop app and IDE extension on the same host:
+From the RoslynMCP checkout root, add a user-level registration. The desktop app and IDE extension can use it on the same Codex host.
 
 ```powershell
-codex mcp add csharp_roslyn -- dotnet "C:\Projects\CSharpMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll"
+$serverDll = (Resolve-Path .\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll).Path
+codex mcp add csharp_roslyn -- dotnet $serverDll
 codex mcp list
 codex mcp get csharp_roslyn
 ```
 
-To expose the two optional tools as well, remove and re-add the registration with the `all` feature profile:
+To expose the two optional tools as well, remove and re-add the registration with the `all` feature profile.
 
 ```powershell
+$serverDll = (Resolve-Path .\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll).Path
 codex mcp remove csharp_roslyn
-codex mcp add csharp_roslyn --env CSHARPMCP_TOOL_GROUPS=all -- dotnet "C:\Projects\CSharpMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll"
+codex mcp add csharp_roslyn --env CSHARPMCP_TOOL_GROUPS=all -- dotnet $serverDll
 ```
 
 Use `CSHARPMCP_TOOL_GROUPS=api`, `architecture`, or `api,architecture` instead of `all` when only one specialized group is needed.
@@ -218,7 +244,7 @@ Add the following to `%USERPROFILE%\.codex\config.toml` to make the server avail
 ```toml
 [mcp_servers.csharp_roslyn]
 command = "dotnet"
-args = ["C:\\Projects\\CSharpMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
+args = ["C:\\repo\\RoslynMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
 startup_timeout_sec = 30
 tool_timeout_sec = 300
 default_tools_approval_mode = "writes"
@@ -239,7 +265,7 @@ Place the same configuration in `<repository>\.codex\config.toml` when only that
 # C:\repo\MyApplication\.codex\config.toml
 [mcp_servers.csharp_roslyn]
 command = "dotnet"
-args = ["C:\\Projects\\CSharpMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
+args = ["C:\\repo\\RoslynMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
 startup_timeout_sec = 30
 tool_timeout_sec = 300
 default_tools_approval_mode = "writes"
@@ -257,7 +283,7 @@ Project-scoped MCP configuration is loaded only for trusted projects. This optio
 5. Add this argument:
 
    ```text
-   C:\Projects\CSharpMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll
+   C:\repo\RoslynMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll
    ```
 
 6. Optionally set `CSHARPMCP_TOOL_GROUPS=all` in the server environment.
@@ -266,7 +292,7 @@ Project-scoped MCP configuration is loaded only for trusted projects. This optio
 ### Verify and troubleshoot registration
 
 - Run `codex mcp list` and confirm that `csharp_roslyn` is `enabled`.
-- Run `codex mcp get csharp_roslyn` and confirm that it points to the Release DLL above.
+- Run `codex mcp get csharp_roslyn` and confirm that it points to your installed executable or Release DLL.
 - In Codex CLI or the desktop composer, use `/mcp` to confirm that the connected server exposes its tools.
 - Restart the current Codex app, CLI session, or IDE extension after changing MCP configuration; existing tasks may retain the catalog loaded when they started.
 - If Codex reports that `csharp_roslyn` is not discoverable, verify the DLL exists, run the one-command test process, and check for a second project-level configuration that disables or filters the server.
@@ -301,16 +327,31 @@ After registering the server, add durable selection and verification guidance to
 - Run `find_references`, `affected_symbols`, and `test_impact` before changing a contract or signature.
 - Run `implementation_map` before editing an interface, abstract member, handler, or dependency-injection contract.
 - After meaningful edits, run `diagnostics` for affected projects and then the repository's authoritative build and relevant tests.
-- Treat Roslyn results as compile-time facts, not proof of reflection, dynamic loading, configuration, database behavior, or distributed routing.
+- Check reflection, dynamic loading, and configuration separately when they can affect runtime behavior.
 ```
+
+## Connect Claude Code
+
+The Windows installer can add the `csharp_roslyn` registration when Claude Code is available. For manual registration, build the Release server and run these commands from the RoslynMCP checkout root. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp)
+
+```powershell
+$serverDll = (Resolve-Path .\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll).Path
+claude mcp add --transport stdio --scope user csharp_roslyn -- dotnet $serverDll
+claude mcp list
+claude mcp get csharp_roslyn
+```
+
+For a project-specific registration, resolve `$serverDll` as shown above, then run `claude mcp add` from the target repository in the same PowerShell session. Use `--scope project` for a shared `.mcp.json` or omit `--scope` for a private local-project registration. Project-scoped MCP definitions require approval on first use.
+
+To enable the optional tools, place `--env CSHARPMCP_TOOL_GROUPS=all` before `--transport stdio` in the add command. In a Claude Code session, `/mcp` shows connection and tool status.
 
 ## Connect OpenCode
 
 The Windows installer registers CSharpMCP with Codex and Claude Code, but OpenCode registration is currently manual. RoslynMCP is a local stdio server, so configure a command rather than a remote URL. Complete the build prerequisites above first, or install the self-contained Windows package.
 
-### OpenCode 1 (stable)
+### OpenCode 1
 
-Add the server to OpenCode's global config at `%USERPROFILE%\.config\opencode\opencode.jsonc` to use it in every repository, or merge it into `opencode.jsonc` in one repository root for project-only use. OpenCode merges configuration sources, so preserve any existing settings around the `mcp` object. The current stable format is documented in the [official OpenCode MCP guide](https://opencode.ai/docs/mcp-servers/) and [configuration guide](https://opencode.ai/docs/config/).
+Add the server to OpenCode's global config at `%USERPROFILE%\.config\opencode\opencode.jsonc` to use it in every repository, or merge it into `opencode.jsonc` in one repository root for project-only use. Preserve existing settings around the `mcp` object when you merge the configuration. [OpenCode 1 MCP guide](https://opencode.ai/v1/docs/mcp-servers/) · [OpenCode 1 configuration guide](https://opencode.ai/v1/docs/config/)
 
 For the normal Windows installer location, add:
 
@@ -333,7 +374,7 @@ For the normal Windows installer location, add:
 For a source checkout, replace the `command` array with the Release DLL command:
 
 ```json
-["dotnet", "C:\\Projects\\CSharpMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
+["dotnet", "C:\\repo\\RoslynMCP\\src\\CSharpMcp.Server\\bin\\Release\\net10.0\\CSharpMcp.Server.dll"]
 ```
 
 To expose the optional API compatibility and architecture tools, also add this property beside `command`, `enabled`, and `timeout`:
@@ -344,9 +385,9 @@ To expose the optional API compatibility and architecture tools, also add this p
 }
 ```
 
-### OpenCode 2 beta
+### OpenCode 2
 
-OpenCode 2 currently installs separately as `opencode2` and accepts the stable configuration above for compatibility. For its native V2 schema, put named servers under `mcp.servers` and omit `enabled`; servers are active unless `disabled` is `true`. See the official [V2 MCP guide](https://opencode.ai/v2/docs/mcp-servers) and [V1 migration guide](https://opencode.ai/v2/docs/migrate-v1/).
+For the native V2 schema, put named servers under `mcp.servers`. Servers are enabled by default. [OpenCode 2 MCP guide](https://opencode.ai/docs/mcp-servers) · [V1 migration guide](https://opencode.ai/docs/migrate-v1/)
 
 ```json
 {
@@ -368,7 +409,7 @@ Use the same source-checkout `command` replacement or `environment` property sho
 
 ### Verify the OpenCode connection
 
-Restart OpenCode after editing the config, then run `opencode mcp list` (or `opencode2 mcp list` for V2) and confirm that `csharp_roslyn` is connected. OpenCode prefixes the server's tools with its configured name, so direct tools appear as `csharp_roslyn_<tool-name>`; under V2's default Code Mode they are grouped by the normalized server name. A first request can be:
+Restart OpenCode after editing the config, then run `opencode mcp list` and confirm that `csharp_roslyn` is connected. Direct tools appear as `csharp_roslyn_<tool-name>`. OpenCode 2 groups the tools by server name in its default Code Mode. Try this first request.
 
 ```text
 Use csharp_roslyn to trust C:\repo\MyApplication\MyApplication.sln for this session, then run workspace_health and solution_overview in Release configuration. Stop and report workspace-load diagnostics if the solution is incomplete.
@@ -378,7 +419,7 @@ If the server does not connect, verify the configured executable or DLL exists a
 
 ## Portable Agent Skills for Codex and Claude Code
 
-Codex and Claude Code both implement the open Agent Skills directory format: a skill is a directory whose entry point is `SKILL.md` with `name` and `description` YAML frontmatter. Both clients initially load the small discovery metadata and load the body when the skill is selected, so the detailed workflow can stay out of normal context. The portable core is documented by the [Agent Skills specification](https://agentskills.io/specification), [OpenAI's Codex skills guidance](https://developers.openai.com/plugins/concepts/skills), and [Anthropic's Claude Code skills guidance](https://code.claude.com/docs/en/slash-commands).
+Agent Skills teach Codex and Claude Code when to use a tool, what inputs to provide, and how to interpret the results. Both clients initially load the discovery metadata from `SKILL.md` and read the detailed workflow when the skill is selected. [Agent Skills specification](https://agentskills.io/specification) · [Codex skills guide](https://developers.openai.com/plugins/concepts/skills) · [Claude Code skills guide](https://code.claude.com/docs/en/skills)
 
 The relevant client differences are intentionally isolated:
 
@@ -408,15 +449,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-RoslynSkil
 
 Use `-Client Codex` or `-Client Claude` to install one client only. Existing skill folders are protected by default; pass `-Force` to update files in an existing installation. The installer copies the canonical portable skill package into each client's native discovery directory, so user- and project-scoped installations do not depend on relative adapter paths. Restart the active client session after installation.
 
-Skills teach the agent when and how to use a tool; they do not register the MCP server. Codex registration is described above. Register the same local stdio server for Claude Code with the current CLI option order documented by [Anthropic's MCP guide](https://code.claude.com/docs/en/mcp):
-
-```powershell
-claude mcp add --transport stdio --scope user csharp_roslyn -- dotnet "C:\Projects\CSharpMCP\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll"
-claude mcp list
-claude mcp get csharp_roslyn
-```
-
-Use `--scope project` to write a shared `.mcp.json` for one repository, or omit `--scope` for Claude's private local-project scope. Project-scoped MCP definitions require approval when first used. To expose both optional tool groups, place `--env CSHARPMCP_TOOL_GROUPS=all` before `csharp_roslyn` in the add command. In a Claude Code session, `/mcp` shows connection and tool status.
+The skills use the registered `csharp_roslyn` server. [Connect Codex](#connect-codex) · [Connect Claude Code](#connect-claude-code)
 
 ### Invoke the skills
 
@@ -491,7 +524,7 @@ The server uses the stable Microsoft C# SDK 2.0.0 and negotiates the MCP `2026-0
 
 HTTP statelessness, standardized HTTP headers, and OAuth are not applicable to this stdio-only local server. MCP Apps add a user-interface surface rather than compiler facts. The separate Tasks extension is intentionally not registered: existing queries are bounded, cancellable request/response operations, and task polling would add client and server state without improving their semantic accuracy. If a future full-solution operation cannot be bounded to the normal tool timeout, it should be independently justified before adding the Tasks package.
 
-The wire contract is exercised by an SDK client integration test, including protocol negotiation, server identity, non-empty field-level schemas for every default tool, a bounded catalog and result defaults, direct structured output, text fallback, closed-world annotations, and progress notifications. See the [Microsoft C# SDK 2.0 release notes](https://github.com/modelcontextprotocol/csharp-sdk/releases/tag/v2.0.0) and [MCP C# SDK tool documentation](https://csharp.sdk.modelcontextprotocol.io/concepts/tools/tools.html).
+The wire contract is exercised by an SDK client integration test, including protocol negotiation, server identity, non-empty field-level schemas for every default tool, a bounded catalog and result defaults, direct structured output, text fallback, closed-world annotations, and progress notifications. [MCP C# SDK 2.0 release notes](https://github.com/modelcontextprotocol/csharp-sdk/releases/tag/v2.0.0) · [MCP C# SDK 2.0 tool documentation](https://csharp.sdk.modelcontextprotocol.io/v2/concepts/tools/tools.html)
 
 ## Tools
 
@@ -553,7 +586,7 @@ Use csharp_roslyn to inspect M:MyApplication.Services.OrderService.PlaceOrderAsy
 After making an edit, ask for both semantic and executable verification:
 
 ```text
-Use csharp_roslyn diagnostics for the affected projects with analyzers enabled and compare against the diagnostics_delta baseline captured before the edit. Then run the repository's normal build and relevant tests. Report newly introduced diagnostics separately from pre-existing diagnostics.
+Use csharp_roslyn diagnostics_delta with the pre-edit baseline token and the same workspace, project, severity, and analyzer settings. Then run the repository's normal build and relevant tests. Report which diagnostics the edit introduced or resolved.
 ```
 
 ### Sample prompt for every exposed tool
@@ -659,7 +692,7 @@ Replace the example paths, project names, symbols, and line numbers with values 
 - `diagnostics_delta`
 
   ```text
-  Use csharp_roslyn diagnostics_delta on MyApplication.Core with analyzers enabled and no baseline token to capture a baseline. Give me the token, and after my edits use the same tool with that token to report only introduced, resolved, or changed diagnostics.
+  Use csharp_roslyn diagnostics_delta on MyApplication.Core with analyzers enabled and no baseline token to capture a baseline. Give me the token. After my edits, use that token and the same settings to report introduced and resolved diagnostics.
   ```
 
 - `test_impact`
@@ -773,7 +806,7 @@ $env:CSHARPMCP_TOOL_GROUPS = "api,architecture"
 dotnet .\src\CSharpMcp.Server\bin\Release\net10.0\CSharpMcp.Server.dll
 ```
 
-Use `all` to enable every optional group. Hidden tools are both omitted from `tools/list` and rejected if called directly. `api_compatibility` requires the checked-in .NET tool manifest; run `dotnet tool restore` after cloning or updating the repository.
+Use `all` to enable every optional group. Hidden tools are both omitted from `tools/list` and rejected if called directly. For DLL baseline comparisons with `api_compatibility`, run `dotnet tool restore` to install the ApiCompat version pinned in the .NET tool manifest.
 
 ## Cache and correctness
 

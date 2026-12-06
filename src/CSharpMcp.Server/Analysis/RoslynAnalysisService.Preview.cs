@@ -23,8 +23,10 @@ namespace CSharpMcp.Analysis;
 internal sealed partial class RoslynAnalysisService
 {
     private const int MaximumDiagnosticBaselines = 20;
+    private const int MaximumTestImpactReferencesPerSymbol = 2_000;
     private const int MaximumPreviewTextPerPage = 32_000;
     private const int MaximumSingleEditText = 16_000;
+    private const int MaximumRenameBindingExamples = 50;
     private const int MaximumManualSignatureReferences = 50;
     private static readonly StringComparer PhysicalFilePathComparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
@@ -112,6 +114,8 @@ internal sealed partial class RoslynAnalysisService
             .ToArray();
         var page = await CreateRefactorEditPageAsync(snapshot.Solution, changedSolution, changedDocumentIds, pageOffset,
             maxResults, cancellationToken).ConfigureAwait(false);
+        var (bindingChangeCount, bindingChanges) = await FindProjectedRenameBindingChangesAsync(changedSolution, page, cancellationToken)
+            .ConfigureAwait(false);
         var documentMoves = GetDocumentMoves(snapshot.Solution, changedSolution, changedDocumentIds)
             .Where(move => !page.LinkedFileConflicts.Any(conflict =>
                 PhysicalFilePathComparer.Equals(conflict.File, Path.GetFullPath(move.OldFile))))
@@ -208,12 +212,104 @@ internal sealed partial class RoslynAnalysisService
                 roslynConflictAnnotations,
                 introducedDiagnostics = introduced,
                 page.LinkedFileConflicts,
+                bindingChangeCount,
+                bindingChanges,
                 hasPotentialConflict = containingConflict.Length > 0 || roslynConflictAnnotations.Count > 0 ||
-                    page.LinkedFileConflicts.Count > 0 || introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
+                    page.LinkedFileConflicts.Count > 0 || bindingChangeCount > 0 ||
+                    introduced.Any(record => record.Severity == DiagnosticSeverity.Error.ToString())
             },
             appliedToDisk = false
         };
         return Wrap(data, page.Changes.Count, page.Truncated, snapshot);
+    }
+
+    private static async Task<(int Count, IReadOnlyList<object> Examples)> FindProjectedRenameBindingChangesAsync(
+        Solution renamedSolution, RefactorEditPage page, CancellationToken cancellationToken)
+    {
+        if (page.ProjectedDocuments.Count == 0)
+        {
+            return (0, []);
+        }
+
+        // Roslyn validates its own rename. Compare that plan with the physical patch, which can add edits
+        // to independent linked contexts and can alter bindings in their dependents.
+        var affectedProjects = GetPreviewAffectedProjects(renamedSolution, page.ProjectedDocuments.Keys);
+        var count = 0;
+        var examples = new List<object>();
+        foreach (var planned in renamedSolution.Projects.Where(project => affectedProjects.Contains(project.Id))
+                     .SelectMany(project => project.Documents))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var projected = page.ValidationSolution.GetDocument(planned.Id)!;
+            var plannedRoot = await planned.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            var projectedRoot = await projected.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            var plannedModel = await planned.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            var projectedModel = await projected.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            if (plannedRoot is null || projectedRoot is null || plannedModel is null || projectedModel is null)
+            {
+                continue;
+            }
+
+            var changes = page.ProjectedDocuments.ContainsKey(planned.Id)
+                ? (await projected.GetTextChangesAsync(planned, cancellationToken).ConfigureAwait(false)).OrderBy(change => change.Span.Start).ToArray()
+                : [];
+            foreach (var name in plannedRoot.DescendantNodes(descendIntoTrivia: true).OfType<SimpleNameSyntax>())
+            {
+                if (plannedModel.GetSymbolInfo(name, cancellationToken).Symbol is not { } expected)
+                {
+                    continue;
+                }
+
+                var end = MapRenameIdentifierEnd(name.Identifier.Span.End, changes);
+                var token = end > projectedRoot.FullSpan.Start && end <= projectedRoot.FullSpan.End
+                    ? projectedRoot.FindToken(end - 1, findInsideTrivia: true)
+                    : default;
+                var actual = token.Span.End == end && token.Parent is SimpleNameSyntax projectedName && token == projectedName.Identifier
+                    ? projectedModel.GetSymbolInfo(projectedName, cancellationToken).Symbol
+                    : null;
+                if (actual is not null && (SymbolEqualityComparer.Default.Equals(expected, actual) ||
+                    Equals(expected.ContainingAssembly?.Identity, actual.ContainingAssembly?.Identity) &&
+                    SymbolResolver.GetStableId(expected) == SymbolResolver.GetStableId(actual)))
+                {
+                    continue;
+                }
+
+                count++;
+                if (examples.Count < MaximumRenameBindingExamples)
+                {
+                    examples.Add(new
+                    {
+                        location = await CreatePositionAsync(planned, name.Identifier.GetLocation(), cancellationToken).ConfigureAwait(false),
+                        status = actual is null ? "unresolved" : "rebound",
+                        originalTarget = SymbolResolver.GetStableId(expected),
+                        actualTarget = actual is null ? null : SymbolResolver.GetStableId(actual)
+                    });
+                }
+            }
+        }
+
+        return (count, examples);
+    }
+
+    private static int MapRenameIdentifierEnd(int originalEnd, IReadOnlyList<TextChange> changes)
+    {
+        // Track the end of the identifier so adding a qualifier before it preserves the lookup.
+        var projectedEnd = originalEnd;
+        foreach (var change in changes)
+        {
+            if (change.Span.Start >= originalEnd)
+            {
+                break;
+            }
+
+            projectedEnd += (change.NewText?.Length ?? 0) - (Math.Min(change.Span.End, originalEnd) - change.Span.Start);
+            if (change.Span.End >= originalEnd)
+            {
+                break;
+            }
+        }
+
+        return projectedEnd;
     }
 
     private static string CreatePreviewCursorFingerprint(
@@ -1341,6 +1437,7 @@ internal sealed partial class RoslynAnalysisService
 
         var impacted = new Dictionary<string, (IMethodSymbol Method, int Depth, IReadOnlyList<string> Path, SourcePosition Evidence)>(StringComparer.Ordinal);
         var traversedReferences = 0;
+        var referencesTruncated = false;
         while (queue.Count > 0 && impacted.Count < resultLimit)
         {
             var (current, depth, path) = queue.Dequeue();
@@ -1350,8 +1447,15 @@ internal sealed partial class RoslynAnalysisService
             }
 
             var references = await SymbolFinder.FindReferencesAsync(current, snapshot.Solution, cancellationToken: cancellationToken).ConfigureAwait(false);
-            foreach (var reference in references.SelectMany(group => group.Locations).Take(2_000))
+            var inspected = 0;
+            foreach (var reference in references.SelectMany(group => group.Locations))
             {
+                if (inspected++ == MaximumTestImpactReferencesPerSymbol)
+                {
+                    referencesTruncated = true;
+                    break;
+                }
+
                 traversedReferences++;
                 var model = await reference.Document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
                 if (model?.GetEnclosingSymbol(reference.Location.SourceSpan.Start, cancellationToken) is not IMethodSymbol caller)
@@ -1362,7 +1466,7 @@ internal sealed partial class RoslynAnalysisService
                 var callerId = SymbolResolver.GetStableId(caller);
                 var callerPath = path.Append(callerId).ToArray();
                 var evidence = await CreatePositionAsync(reference.Document, reference.Location, cancellationToken).ConfigureAwait(false);
-                if (IsTestProject(reference.Document.Project))
+                if (IsTestProject(snapshot, reference.Document.Project))
                 {
                     if (!impacted.TryGetValue(callerId, out var existing) || existing.Depth > depth + 1)
                     {
@@ -1402,13 +1506,15 @@ internal sealed partial class RoslynAnalysisService
             maxDepth = depthLimit,
             tests,
             traversedReferences,
+            referencesTruncated,
             limitations = new[]
             {
                 "Reflection, runtime discovery, configuration, generated tests, and external test assemblies are not resolved.",
                 "A reported test is a static dependency candidate, not proof that the changed behavior executes at runtime."
             }
         };
-        return Wrap(data, tests.Count, queue.Count > 0 || impacted.Count >= resultLimit, snapshot);
+        return Wrap(data, tests.Count, referencesTruncated || impacted.Count > tests.Count ||
+            queue.Any(item => item.Depth < depthLimit), snapshot);
     }
 
     private static async Task<IReadOnlyList<ISymbol>> GetRenameRelatedSymbolsAsync(

@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 
 namespace CSharpMcp.Analysis;
@@ -59,6 +60,11 @@ internal static class SymbolResolver
         CancellationToken cancellationToken)
     {
         var projects = SelectProjects(solution, projectName).ToArray();
+        if (query.StartsWith("L:", StringComparison.Ordinal))
+        {
+            return await ResolveLocalFunctionAsync(projects, query, cancellationToken).ConfigureAwait(false);
+        }
+
         var candidates = new List<ISymbol>();
 
         foreach (var project in projects)
@@ -118,7 +124,46 @@ internal static class SymbolResolver
     /// </summary>
     public static string GetStableId(ISymbol symbol)
     {
+        if (symbol is IMethodSymbol { MethodKind: MethodKind.LocalFunction, ContainingSymbol: { } owner } &&
+            symbol.DeclaringSyntaxReferences.FirstOrDefault() is { } declaration)
+        {
+            var path = Uri.EscapeDataString(declaration.SyntaxTree.FilePath);
+            return FormattableString.Invariant($"L:{path}|{declaration.Span.Start}|{symbol.ContainingAssembly?.Identity}|{GetStableId(owner)}.{symbol.Name}");
+        }
+
         return symbol.GetDocumentationCommentId() ?? symbol.ToDisplayString(QualifiedFormat);
+    }
+
+    private static async Task<IReadOnlyList<ISymbol>> ResolveLocalFunctionAsync(
+        IEnumerable<Project> projects, string id, CancellationToken cancellationToken)
+    {
+        var pathEnd = id.IndexOf('|');
+        var positionEnd = pathEnd < 0 ? -1 : id.IndexOf('|', pathEnd + 1);
+        if (positionEnd < 0 || !int.TryParse(id.AsSpan(pathEnd + 1, positionEnd - pathEnd - 1), out var position))
+        {
+            return [];
+        }
+
+        var path = Uri.UnescapeDataString(id[2..pathEnd]);
+        var candidates = new List<ISymbol>();
+        foreach (var document in projects.SelectMany(project => project.Documents).Where(document => document.FilePath == path))
+        {
+            var root = await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false);
+            if (root is null || !root.FullSpan.Contains(position))
+            {
+                continue;
+            }
+
+            var declaration = root.FindToken(position).Parent?.AncestorsAndSelf().OfType<LocalFunctionStatementSyntax>()
+                .FirstOrDefault(candidate => candidate.SpanStart == position);
+            var model = declaration is null ? null : await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false);
+            if (declaration is not null && model?.GetDeclaredSymbol(declaration, cancellationToken) is { } symbol && GetStableId(symbol) == id)
+            {
+                candidates.Add(symbol);
+            }
+        }
+
+        return candidates;
     }
 
     /// <summary>

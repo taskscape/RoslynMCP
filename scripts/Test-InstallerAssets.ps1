@@ -61,6 +61,7 @@ $requiredInstallerEvidence = @(
     'ExecAndCaptureOutput',
     'CreateDotNetSdkSelectionDirectory',
     'DotNetHostHasCompatibleSdk',
+    'ProbeDotNetSdkHosts',
     '-DotNetHostPath ""{code:GetDotNetSdkHostPath}""',
     "'--version'",
     'Found .NET SDK compatible with global.json',
@@ -140,6 +141,61 @@ $previousCodexHome = $env:CODEX_HOME
 New-Item -ItemType Directory -Path $temporaryRoot | Out-Null
 try
 {
+    $isccCommand = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $iscc = if ($isccCommand) { $isccCommand.Source }
+    if (-not $iscc -and ${env:ProgramFiles(x86)})
+    {
+        $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+    }
+    if ($iscc -and [System.IO.File]::Exists($iscc))
+    {
+        $probe = [regex]::Match($installerDefinition, '(?ms)^function ProbeDotNetSdkHosts\b.*?(?=^function RequiredDotNetSdkIsInstalled)').Value
+        if (-not $probe) { throw 'Could not extract installer SDK host selection for the fixture.' }
+        $fixture = @'
+[Setup]
+AppName=CSharpMCP SDK selection test
+AppVersion=1.0
+DefaultDirName={tmp}\CSharpMCPSdkSelection
+CreateAppDir=no
+Uninstallable=no
+PrivilegesRequired=lowest
+OutputBaseFilename=SdkSelectionTest
+
+[Code]
+var
+  Calls: String;
+
+function DotNetHostHasCompatibleSdk(const Host, SelectionDirectory: String): Boolean;
+begin
+  Calls := Calls + Host + ';';
+  Result := Host = 'C:\working sdk\dotnet.exe';
+end;
+
+__PROBE__
+function InitializeSetup(): Boolean;
+var
+  Found: Boolean;
+begin
+  Found := ProbeDotNetSdkHosts('fixture', 'C:\system\dotnet.exe', 'C:\user\dotnet.exe',
+    'C:\sdk-less;C:\sdk-less;"C:\working sdk";C:\unused');
+  if Found and (Calls = 'C:\system\dotnet.exe;C:\user\dotnet.exe;C:\sdk-less\dotnet.exe;C:\working sdk\dotnet.exe;') then
+    SaveStringToFile(ExpandConstant('{param:RESULTFILE}'), 'passed', False);
+  Result := False;
+end;
+'@
+        $fixtureFile = Join-Path $temporaryRoot 'SdkSelectionTest.iss'
+        $fixtureResult = Join-Path $temporaryRoot 'sdk-selection-result.txt'
+        [System.IO.File]::WriteAllText($fixtureFile, $fixture.Replace('__PROBE__', $probe))
+        & $iscc /Qp "/O$temporaryRoot" $fixtureFile
+        if ($LASTEXITCODE -ne 0) { throw 'The SDK host selection fixture did not compile.' }
+        Start-Process -FilePath (Join-Path $temporaryRoot 'SdkSelectionTest.exe') -WindowStyle Hidden -Wait `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', ('/RESULTFILE="{0}"' -f $fixtureResult))
+        if (-not [System.IO.File]::Exists($fixtureResult) -or [System.IO.File]::ReadAllText($fixtureResult) -ne 'passed')
+        {
+            throw 'Setup did not select the later compatible SDK host after an incompatible PATH entry.'
+        }
+    }
+
     $appId = [regex]::Match($installerDefinition, '(?m)^AppId=\{(\{[0-9A-Fa-f-]+\})\s*$').Groups[1].Value
     if (-not $appId) { throw 'Could not resolve the Inno Setup AppId for the smoke test fixture.' }
     $uninstallKeyFixture = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${appId}_is1"
@@ -1037,23 +1093,32 @@ Start-Sleep -Seconds 30
             }
         }
 
-        $env:PATH = "$env:SystemRoot\System32"
+        $brokenBin = Join-Path $temporaryRoot 'broken client shims'
+        $null = [System.IO.Directory]::CreateDirectory($brokenBin)
+        Set-Content -LiteralPath (Join-Path $brokenBin 'codex.exe') -Value 'This executable cannot launch.' -Encoding ascii
+        Set-Content -LiteralPath (Join-Path $brokenBin 'claude.cmd') -Encoding ascii -Value @'
+@echo off
+echo Error: Cannot find module 'C:\stale\node_modules\@anthropic-ai\claude-code\cli.js' 1>&2
+exit /b 1
+'@
+        $env:PATH = "$brokenBin;$env:SystemRoot\System32"
         $fallbackStatePath = Join-Path $temporaryRoot 'fallback-registration-state.json'
         $fallbackRecoveryPath = Join-Path $temporaryRoot 'fallback-cleanup.json'
         & $registerClients -ServerPath $fakeServerPath -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath
         $fallbackState = Get-Content -LiteralPath $fallbackStatePath -Raw | ConvertFrom-Json
         if (@($fallbackState.Registrations | Where-Object { $_.Status -eq 'registered' -and $_.InstalledByInstaller }).Count -ne 2)
         {
-            throw 'The registration helper did not verify both clients using their default install locations.'
+            throw 'Registration did not bypass the broken PATH clients and verify both fallback installations.'
         }
 
         & $unregisterClients -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath -RemoveInstallerState
         if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.codex-added") -or
             (Test-Path -LiteralPath "$env:FAKE_MCP_LOG.claude-added"))
         {
-            throw 'The uninstall helper did not remove both registrations through their default installs.'
+            throw 'Uninstall did not bypass the broken PATH clients and remove both registrations through their fallback installations.'
         }
 
+        $env:PATH = "$env:SystemRoot\System32"
         Remove-Item -LiteralPath (Join-Path $npmBin 'codex.cmd'), (Join-Path $npmBin 'claude.cmd')
         & $registerClients -ServerPath $fakeServerPath -StatePath $fallbackStatePath -RecoveryPath $fallbackRecoveryPath
         $missingState = Get-Content -LiteralPath $fallbackStatePath -Raw | ConvertFrom-Json

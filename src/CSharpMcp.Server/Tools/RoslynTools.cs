@@ -533,11 +533,12 @@ internal sealed class RoslynTools
     public async Task<McpToolResponse> ConditionalCompilationMatrixAsync(
         [Description("Absolute workspace path.")] string workspacePath,
         [Description("Exact C# project name.")] string projectName,
-        [Description("One to sixteen comma-, semicolon-, or space-delimited preprocessor-symbol sets; use an empty string for no symbols.")] string[] symbolSets,
+        [Description("One to sixteen comma-, semicolon-, or space-delimited preprocessor-symbol sets. Use an empty string for no explicit symbols.")] string[] symbolSets,
         [Description("Optional MSBuild Configuration values; defaults to Debug. Combined matrix is limited to 32 variants.")] string[]? configurations = null,
         [Description("Optional target frameworks for separate MSBuild evaluations; omit for the project default.")] string[]? targetFrameworks = null,
         [Description("Optional absolute document path used to restrict declaration and inactive-region output.")] string? documentPath = null,
         [Description("Maximum diagnostics, declarations, and inactive regions per section, from 1 to 1000.")] int maxResults = 50,
+        [Description("Keep the evaluated configuration, framework, and project defines and add each explicit symbol set to them.")] bool includeEvaluatedSymbols = false,
         IProgress<ProgressNotificationValue>? progress = null,
         CancellationToken cancellationToken = default)
     {
@@ -550,7 +551,8 @@ internal sealed class RoslynTools
                 targetFrameworks,
                 documentPath,
                 maxResults,
-                cancellationToken),
+                cancellationToken,
+                includeEvaluatedSymbols),
             progress,
             $"Compiling {symbolSets.Length} preprocessor-symbol variant(s).").ConfigureAwait(false);
     }

@@ -225,9 +225,48 @@ begin
   end;
 end;
 
+function ProbeDotNetSdkHosts(const SelectionDirectory, SystemHost, UserHost, PathValue: String): Boolean;
+var
+  Candidates, PathDirectories: TStringList;
+  Directory, Host: String;
+  I: Integer;
+begin
+  Result := False;
+  Candidates := TStringList.Create;
+  PathDirectories := TStringList.Create;
+  try
+    Candidates.Add(SystemHost);
+    if Candidates.IndexOf(UserHost) < 0 then
+      Candidates.Add(UserHost);
+    PathDirectories.Delimiter := ';';
+    PathDirectories.StrictDelimiter := True;
+    PathDirectories.DelimitedText := PathValue;
+    for I := 0 to PathDirectories.Count - 1 do
+    begin
+      Directory := Trim(PathDirectories[I]);
+      if Directory <> '' then
+      begin
+        Host := AddBackslash(Directory) + 'dotnet.exe';
+        if Candidates.IndexOf(Host) < 0 then
+          Candidates.Add(Host);
+      end;
+    end;
+    for I := 0 to Candidates.Count - 1 do
+    begin
+      if DotNetHostHasCompatibleSdk(Candidates[I], SelectionDirectory) then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+  finally
+    PathDirectories.Free;
+    Candidates.Free;
+  end;
+end;
+
 function RequiredDotNetSdkIsInstalled(): Boolean;
 var
-  PathDotNet: String;
   SelectionDirectory: String;
 begin
   Result := False;
@@ -235,18 +274,9 @@ begin
   if not CreateDotNetSdkSelectionDirectory(SelectionDirectory) then
     Exit;
 
-  { Check the supported system-wide host first, then common private/PATH hosts. }
-  Result := DotNetHostHasCompatibleSdk(ExpandConstant('{pf64}\dotnet\dotnet.exe'), SelectionDirectory);
-  if Result then
-    Exit;
-
-  Result := DotNetHostHasCompatibleSdk(ExpandConstant('{localappdata}\Microsoft\dotnet\dotnet.exe'), SelectionDirectory);
-  if Result then
-    Exit;
-
-  PathDotNet := FileSearch('dotnet.exe', GetEnv('PATH'));
-  if PathDotNet <> '' then
-    Result := DotNetHostHasCompatibleSdk(PathDotNet, SelectionDirectory);
+  Result := ProbeDotNetSdkHosts(SelectionDirectory,
+    ExpandConstant('{pf64}\dotnet\dotnet.exe'),
+    ExpandConstant('{localappdata}\Microsoft\dotnet\dotnet.exe'), GetEnv('PATH'));
 end;
 
 function DownloadDotNetSdkInstaller(): String;

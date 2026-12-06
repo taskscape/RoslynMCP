@@ -150,14 +150,19 @@ internal sealed class SolutionTrustStore
         {
             using var stream = File.Open(storePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             var model = JsonSerializer.Deserialize<TrustStoreModel>(stream, JsonOptions);
-            return (model?.Roots ?? []).Select(NormalizeDirectoryPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (model?.Roots is not { } roots)
+            {
+                throw new JsonException("The CSharpMCP trust store must contain a roots array.");
+            }
+
+            return roots.Select(NormalizeDirectoryPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
         {
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
-        catch (Exception exception) when (exception is JsonException or ArgumentException or NotSupportedException ||
-                                          !requireAvailable && exception is (IOException or UnauthorizedAccessException))
+        catch (Exception exception) when (!requireAvailable && exception is
+            (JsonException or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException))
         {
             logger.LogWarning(exception, "Could not load the CSharpMCP trust store at {TrustStorePath}; no persistent trust was granted. Session trust is available", storePath);
             return new HashSet<string>(StringComparer.OrdinalIgnoreCase);

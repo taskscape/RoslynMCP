@@ -116,6 +116,7 @@ function Get-ClientRegistration
     {
         $lookup = Invoke-ExternalCommand -Command $Command -Arguments $arguments -UseUserScope
         $absent = Test-ClientRegistrationAbsent -Result $lookup
+        if ($lookup.LaunchFailed) { return [pscustomobject]@{ Result = $lookup; Absent = $false } }
         if ($lookup.ExitCode -eq 0 -or ($absent -and -not $VerifyAdd))
         {
             return [pscustomobject]@{ Result = $lookup; Absent = $lookup.ExitCode -ne 0 -and $absent }
@@ -141,7 +142,13 @@ function Register-Client
     $awaitingVerification = Test-PendingClientRegistration -Registration $previousRegistration
     $expectedConfiguration = Get-InstallerClientConfiguration -Registration $previousRegistration
     $commandName = if ($ClientName -eq 'Codex') { 'codex' } else { 'claude' }
-    $command = Find-ClientCommand -Name $commandName
+    $command = $null
+    foreach ($candidate in (Get-ClientCommands -Name $commandName))
+    {
+        $command = $candidate
+        $lookup = Get-ClientRegistration -Command $command -ClientName $ClientName -VerifyAdd:$awaitingVerification
+        if (-not $lookup.Result.LaunchFailed) { break }
+    }
     if ($null -eq $command)
     {
         return [pscustomobject]@{
@@ -155,7 +162,6 @@ function Register-Client
         }
     }
 
-    $lookup = Get-ClientRegistration -Command $command -ClientName $ClientName -VerifyAdd:$awaitingVerification
     $existing = $lookup.Result
     if ($existing.ExitCode -eq 0)
     {
@@ -347,8 +353,7 @@ function Find-DotNetSdkCommand
     }
     $localApplicationData = [Environment]::GetFolderPath('LocalApplicationData')
     if ($localApplicationData) { $candidates += Join-Path $localApplicationData 'Microsoft\dotnet\dotnet.exe' }
-    $pathCommand = Find-ClientCommand -Name 'dotnet'
-    if ($null -ne $pathCommand) { $candidates += $pathCommand.Source }
+    $candidates += @(Get-ClientCommands -Name 'dotnet' | ForEach-Object { $_.Source })
 
     foreach ($candidate in ($candidates | Where-Object { $_ } | Select-Object -Unique))
     {

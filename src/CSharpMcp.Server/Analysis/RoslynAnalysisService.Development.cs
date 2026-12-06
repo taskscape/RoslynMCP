@@ -280,7 +280,8 @@ internal sealed partial class RoslynAnalysisService
         }
 
         var directCount = applications.Count;
-        if (includeInherited && IsInheritedAttribute(attributeType))
+        var (inherited, allowMultiple) = GetAttributeInheritance(attributeType);
+        if (includeInherited && inherited)
         {
             foreach (var direct in applications.ToArray())
             {
@@ -294,7 +295,8 @@ internal sealed partial class RoslynAnalysisService
                 };
                 foreach (var inheritedTarget in inheritedTargets.Distinct(SymbolEqualityComparer.Default))
                 {
-                    if (kinds.Count > 0 && !kinds.Contains(inheritedTarget.Kind))
+                    if (kinds.Count > 0 && !kinds.Contains(inheritedTarget.Kind) ||
+                        !allowMultiple && HasCloserAttribute(inheritedTarget, direct.Target, attributeType))
                     {
                         continue;
                     }
@@ -367,11 +369,37 @@ internal sealed partial class RoslynAnalysisService
     /// <summary>
     /// Reads the inherited setting from AttributeUsageAttribute; the CLR default is inherited.
     /// </summary>
-    private static bool IsInheritedAttribute(INamedTypeSymbol attributeType)
+    private static (bool Inherited, bool AllowMultiple) GetAttributeInheritance(INamedTypeSymbol attributeType)
     {
-        var usage = attributeType.GetAttributes().FirstOrDefault(item =>
-            item.AttributeClass?.ToDisplayString() == "System.AttributeUsageAttribute");
-        return usage?.NamedArguments.FirstOrDefault(item => item.Key == nameof(AttributeUsageAttribute.Inherited)).Value.Value as bool? ?? true;
+        for (var current = attributeType; current is not null; current = current.BaseType)
+        {
+            var usage = current.GetAttributes().FirstOrDefault(item =>
+                item.AttributeClass?.ToDisplayString() == "System.AttributeUsageAttribute");
+            if (usage is not null)
+            {
+                return (
+                    usage.NamedArguments.FirstOrDefault(item => item.Key == nameof(AttributeUsageAttribute.Inherited)).Value.Value as bool? ?? true,
+                    usage.NamedArguments.FirstOrDefault(item => item.Key == nameof(AttributeUsageAttribute.AllowMultiple)).Value.Value as bool? ?? false);
+            }
+        }
+
+        return (true, false);
+    }
+
+    private static bool HasCloserAttribute(ISymbol target, ISymbol ancestor, INamedTypeSymbol attributeType)
+    {
+        for (var current = target; current is not null &&
+             !SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, ancestor.OriginalDefinition);
+             current = current is INamedTypeSymbol type ? type.BaseType : GetOverriddenSymbol(current))
+        {
+            if (current.GetAttributes().Any(attribute => SymbolEqualityComparer.Default.Equals(
+                    attribute.AttributeClass?.OriginalDefinition, attributeType.OriginalDefinition)))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -493,16 +521,22 @@ internal sealed partial class RoslynAnalysisService
         var reachabilityCompilation = reachabilityProject is null
             ? null
             : await reachabilityProject.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+        var requiredMembers = GetRequiredMembers(type);
+        var requiredMemberIds = requiredMembers.Select(member => member.id).ToArray();
         var constructors = new List<object>();
         foreach (var constructor in type.InstanceConstructors)
         {
             var accessibility = GetConstructionAccessibility(constructor, reachabilityCompilation);
+            var setsRequiredMembers = constructor.GetAttributes().Any(attribute =>
+                attribute.AttributeClass?.ToDisplayString() == "System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute");
             constructors.Add(new
             {
                 symbol = await DescribeSymbolAsync(constructor, snapshot.Solution, cancellationToken).ConfigureAwait(false),
                 constructor.IsImplicitlyDeclared,
                 accessibleFromProject = accessibility == "accessible",
                 accessibilityFromProject = accessibility,
+                setsRequiredMembers,
+                requiredMemberIds = setsRequiredMembers ? [] : requiredMemberIds,
                 parameters = constructor.Parameters.Select(DescribeParameter).ToArray()
             });
         }
@@ -537,16 +571,6 @@ internal sealed partial class RoslynAnalysisService
                 registration.Location
             })
             .ToArray();
-        var requiredMembers = type.GetMembers()
-            .Where(member => member is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true })
-            .Select(member => new
-            {
-                id = SymbolResolver.GetStableId(member),
-                display = SymbolResolver.GetDisplay(member),
-                accessibility = member.DeclaredAccessibility.ToString()
-            })
-            .ToArray();
-
         return Wrap(new
         {
             type = await DescribeSymbolAsync(type, snapshot.Solution, cancellationToken).ConfigureAwait(false),
@@ -558,6 +582,23 @@ internal sealed partial class RoslynAnalysisService
         }, constructors.Count + factories.Count + registrations.Length + requiredMembers.Length,
             factoryMethods.Count > resultLimit || matchingRegistrations.Count > resultLimit, snapshot);
     }
+
+    private static RequiredMember[] GetRequiredMembers(INamedTypeSymbol type)
+    {
+        var members = new Dictionary<string, RequiredMember>(StringComparer.Ordinal);
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            foreach (var member in current.GetMembers().Where(member => member is IPropertySymbol { IsRequired: true } or IFieldSymbol { IsRequired: true }))
+            {
+                members.TryAdd(member.Name, new RequiredMember(SymbolResolver.GetStableId(member),
+                    SymbolResolver.GetDisplay(member), member.DeclaredAccessibility.ToString()));
+            }
+        }
+
+        return members.Values.ToArray();
+    }
+
+    private sealed record RequiredMember(string id, string display, string accessibility);
 
     private static string GetConstructionAccessibility(IMethodSymbol method, Compilation? caller)
     {
@@ -621,11 +662,17 @@ internal sealed partial class RoslynAnalysisService
     {
         var end = syntax switch
         {
+            BaseTypeDeclarationSyntax type when type.OpenBraceToken.RawKind != 0 => type.OpenBraceToken.SpanStart,
             BaseMethodDeclarationSyntax method when method.Body is not null => method.Body.OpenBraceToken.SpanStart,
-            MethodDeclarationSyntax method when method.ExpressionBody is not null => method.ExpressionBody.ArrowToken.SpanStart,
+            BaseMethodDeclarationSyntax method when method.ExpressionBody is not null => method.ExpressionBody.ArrowToken.SpanStart,
             PropertyDeclarationSyntax property when property.AccessorList is not null => property.AccessorList.OpenBraceToken.SpanStart,
             PropertyDeclarationSyntax property when property.ExpressionBody is not null => property.ExpressionBody.ArrowToken.SpanStart,
+            IndexerDeclarationSyntax indexer when indexer.AccessorList is not null => indexer.AccessorList.OpenBraceToken.SpanStart,
+            IndexerDeclarationSyntax indexer when indexer.ExpressionBody is not null => indexer.ExpressionBody.ArrowToken.SpanStart,
+            AccessorDeclarationSyntax accessor when accessor.Body is not null => accessor.Body.OpenBraceToken.SpanStart,
+            AccessorDeclarationSyntax accessor when accessor.ExpressionBody is not null => accessor.ExpressionBody.ArrowToken.SpanStart,
             EventDeclarationSyntax @event when @event.AccessorList is not null => @event.AccessorList.OpenBraceToken.SpanStart,
+            VariableDeclaratorSyntax variable when variable.Initializer is not null => variable.Initializer.EqualsToken.SpanStart,
             _ => syntax.Span.End
         };
         return Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(syntax.SpanStart, end);

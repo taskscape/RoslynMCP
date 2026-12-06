@@ -603,6 +603,49 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
     }
 
     [Theory]
+    [InlineData("M", "()")]
+    [InlineData("P", "")]
+    public async Task RenamePreviewReportsAReboundReferenceInAnIndependentLinkedProject(string symbolKind, string suffix)
+    {
+        var source = $$"""
+            #if ALPHA
+            using Current = Alpha.Service;
+            #else
+            using Current = Beta.Service;
+            #endif
+            public class Consumer { public int Run() => new Current().Compute{{suffix}}; }
+            """;
+        var workspacePath = CreateIndependentLinkedProjects(source);
+        WriteSource(Path.Combine("Alpha", "Service.cs"), $$"""
+            namespace Alpha;
+            public class Service { public int Compute{{suffix}} => 1; }
+            """);
+        WriteSource(Path.Combine("Beta", "Service.cs"), $$"""
+            namespace Beta;
+            public class Service
+            {
+                public int Compute{{suffix}} => 2;
+                public int Calculate{{suffix}} => 3;
+            }
+            """);
+
+        var result = await PreviewAsync($"{symbolKind}:Alpha.Service.Compute", newName: "Calculate",
+            workspacePath: workspacePath, projectName: "Alpha");
+
+        var conflicts = result.GetProperty("conflicts");
+        Assert.True(conflicts.GetProperty("hasPotentialConflict").GetBoolean());
+        Assert.Empty(conflicts.GetProperty("introducedDiagnostics").EnumerateArray());
+        Assert.Equal(1, conflicts.GetProperty("bindingChangeCount").GetInt32());
+        var binding = Assert.Single(conflicts.GetProperty("bindingChanges").EnumerateArray());
+        Assert.Equal("Beta", binding.GetProperty("location").GetProperty("Project").GetString());
+        Assert.Equal(Path.Combine(root, "Shared.cs"), binding.GetProperty("location").GetProperty("File").GetString());
+        Assert.Equal("rebound", binding.GetProperty("status").GetString());
+        Assert.Equal($"{symbolKind}:Beta.Service.Compute", binding.GetProperty("originalTarget").GetString());
+        Assert.Equal($"{symbolKind}:Beta.Service.Calculate", binding.GetProperty("actualTarget").GetString());
+        Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Shared.cs")));
+    }
+
+    [Theory]
     [InlineData("unresolved")]
     [InlineData("rebound")]
     [InlineData("unchanged")]
@@ -624,28 +667,7 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
             #endif
             public class Consumer { public int Run() => new Current().Compute(1); }
             """;
-        WriteSource("Shared.cs", source);
-        foreach (var project in new[] { "Alpha", "Beta" })
-        {
-            Directory.CreateDirectory(Path.Combine(root, project));
-            WriteSource(Path.Combine(project, $"{project}.csproj"), $$"""
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup>
-                    <TargetFramework>net10.0</TargetFramework>
-                    <DefineConstants>{{project.ToUpperInvariant()}}</DefineConstants>
-                  </PropertyGroup>
-                  <ItemGroup><Compile Include="../Shared.cs" Link="Shared.cs" /></ItemGroup>
-                </Project>
-                """);
-        }
-
-        var workspacePath = Path.Combine(root, "PreviewFixture.slnx");
-        File.WriteAllText(workspacePath, """
-            <Solution>
-              <Project Path="Alpha/Alpha.csproj" />
-              <Project Path="Beta/Beta.csproj" />
-            </Solution>
-            """);
+        var workspacePath = CreateIndependentLinkedProjects(source);
 
         var result = await PreviewAsync("M:Alpha.Service.Compute(System.Int32)", signature: "(int value, int extra)",
             workspacePath: workspacePath, projectName: "Alpha");
@@ -678,6 +700,33 @@ public sealed class RefactorPreviewReliabilityTests : IDisposable
         }
 
         Assert.Equal(source, File.ReadAllText(Path.Combine(root, "Shared.cs")));
+    }
+
+    private string CreateIndependentLinkedProjects(string source)
+    {
+        WriteSource("Shared.cs", source);
+        foreach (var project in new[] { "Alpha", "Beta" })
+        {
+            Directory.CreateDirectory(Path.Combine(root, project));
+            WriteSource(Path.Combine(project, $"{project}.csproj"), $$"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <DefineConstants>{{project.ToUpperInvariant()}}</DefineConstants>
+                  </PropertyGroup>
+                  <ItemGroup><Compile Include="../Shared.cs" Link="Shared.cs" /></ItemGroup>
+                </Project>
+                """);
+        }
+
+        var workspacePath = Path.Combine(root, "PreviewFixture.slnx");
+        File.WriteAllText(workspacePath, """
+            <Solution>
+              <Project Path="Alpha/Alpha.csproj" />
+              <Project Path="Beta/Beta.csproj" />
+            </Solution>
+            """);
+        return workspacePath;
     }
 
     [Fact]

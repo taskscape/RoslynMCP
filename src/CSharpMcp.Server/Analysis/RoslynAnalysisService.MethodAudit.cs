@@ -1,4 +1,3 @@
-using System.Xml.Linq;
 using CSharpMcp.Workspace;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -67,7 +66,7 @@ internal sealed partial class RoslynAnalysisService
             .OrderBy(project => project.Name, StringComparer.Ordinal)
             .ToArray();
         var testProjectIds = allProjects
-            .Where(IsTestProject)
+            .Where(project => IsTestProject(snapshot, project))
             .Select(project => project.Id)
             .ToHashSet();
         var selectedProjects = SelectProjects(solution, projectName)
@@ -666,45 +665,18 @@ internal sealed partial class RoslynAnalysisService
     /// <summary>
     /// Determines whether a project is test code from its name or evaluated project-file conventions.
     /// </summary>
-    private static bool IsTestProject(Project project)
+    private static bool IsTestProject(WorkspaceSnapshot snapshot, Project project)
     {
-        if (project.Name.Equals("Tests", StringComparison.OrdinalIgnoreCase) ||
+        var metadata = snapshot.GetProjectMetadata(project);
+        return metadata?.IsTestProject ?? (metadata?.PackageReferences.Any(package => IsTestPackage(package.Id)) == true ||
+            project.Name.Equals("Tests", StringComparison.OrdinalIgnoreCase) ||
             project.Name.Equals("Test", StringComparison.OrdinalIgnoreCase) ||
             project.Name.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase) ||
             project.Name.EndsWith(".Test", StringComparison.OrdinalIgnoreCase) ||
             project.Name.EndsWith("-Tests", StringComparison.OrdinalIgnoreCase) ||
             project.Name.EndsWith("-Test", StringComparison.OrdinalIgnoreCase) ||
             project.Name.EndsWith("_Tests", StringComparison.OrdinalIgnoreCase) ||
-            project.Name.EndsWith("_Test", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        if (project.FilePath is null || !File.Exists(project.FilePath))
-        {
-            return false;
-        }
-
-        try
-        {
-            var projectDocument = XDocument.Load(project.FilePath, LoadOptions.None);
-            var isTestProperty = projectDocument.Descendants().Any(element =>
-                (element.Name.LocalName is "IsTestProject" or "TestProject") &&
-                element.Value.Trim().Equals("true", StringComparison.OrdinalIgnoreCase));
-            var hasTestPackage = projectDocument.Descendants().Any(element =>
-                element.Name.LocalName == "PackageReference" &&
-                IsTestPackage((string?)element.Attribute("Include") ?? (string?)element.Attribute("Update")));
-
-            return isTestProperty || hasTestPackage;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        catch (System.Xml.XmlException)
-        {
-            return false;
-        }
+            project.Name.EndsWith("_Test", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>

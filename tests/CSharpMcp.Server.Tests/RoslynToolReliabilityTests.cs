@@ -1044,6 +1044,301 @@ public sealed class RoslynToolReliabilityTests : IDisposable
         Assert.True(limited.Truncated);
     }
 
+    [Theory]
+    [InlineData("string Transform(int value)")]
+    [InlineData("int Transform(string value)")]
+    [InlineData("int Transform(ref int value)")]
+    public async Task JsonApiBaselineDetectsDelegateSignatureChanges(string signature)
+    {
+        var oldProject = Write("Old/Contract.csproj", ProjectXml);
+        Write("Old/Contract.cs", "public delegate int Transform(int value);");
+        var newProject = Write("New/Contract.csproj", ProjectXml);
+        Write("New/Contract.cs", $"public delegate {signature};");
+        var surface = Serialize(await analysis.GetApiCompatibilityAsync(oldProject, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data").GetProperty("currentSurface");
+        var baseline = Write("Baseline.json", surface.GetRawText());
+
+        var comparison = Serialize(await analysis.GetApiCompatibilityAsync(newProject, null, baseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        var change = Assert.Single(comparison.GetProperty("changes").EnumerateArray());
+        Assert.Equal("Breaking", change.GetProperty("severity").GetString());
+        Assert.Equal("contract-changed", change.GetProperty("change").GetString());
+        Assert.Equal("T:Transform", change.GetProperty("current").GetProperty("id").GetString());
+    }
+
+    [Fact]
+    public async Task ProjectScopedApiComparisonIgnoresOtherProjectsInTheBaseline()
+    {
+        Write("A/A.csproj", ProjectXml);
+        Write("A/First.cs", "public class First { }");
+        Write("B/B.csproj", ProjectXml);
+        Write("B/Second.cs", "public class Second { }");
+        var workspace = Write("Fixture.slnx", """
+            <Solution><Project Path="A/A.csproj" /><Project Path="B/B.csproj" /></Solution>
+            """);
+        var result = Serialize(await analysis.GetApiCompatibilityAsync(workspace, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        var baseline = Write("Baseline.json", result.GetProperty("currentSurface").GetRawText());
+        var comparison = Serialize(await analysis.GetApiCompatibilityAsync(workspace, "A", baseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+        Assert.Empty(comparison.GetProperty("changes").EnumerateArray());
+        Assert.Equal(comparison.GetProperty("currentApiCount").GetInt32(), comparison.GetProperty("baselineApiCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task ConditionalMatrixCanRetainEvaluatedBuildDefines()
+    {
+        var project = Write("App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>
+              <TargetFramework>net10.0</TargetFramework>
+              <DefineConstants>$(DefineConstants);PROJECT_FLAG</DefineConstants>
+            </PropertyGroup></Project>
+            """);
+        var source = Write("App/Source.cs", """
+            #if DEBUG && NET10_0 && PROJECT_FLAG
+            public class DebugType { }
+            #endif
+            #if EXTRA
+            public class ExtraType { }
+            #endif
+            """);
+        var variants = Serialize(await analysis.GetConditionalCompilationMatrixAsync(project, "App", ["", "EXTRA"],
+                ["Debug", "Release"], ["net10.0"], source, 50, CancellationToken.None, includeEvaluatedSymbols: true))
+            .GetProperty("data").GetProperty("variants").EnumerateArray().ToArray();
+        Assert.Equal(4, variants.Length);
+        foreach (var variant in variants)
+        {
+            var symbols = variant.GetProperty("symbols").EnumerateArray().Select(value => value.GetString()).ToArray();
+            var declarations = Assert.Single(variant.GetProperty("documents").EnumerateArray())
+                .GetProperty("declarations").EnumerateArray().Select(item => item.GetProperty("id").GetString()).ToArray();
+            Assert.Contains("NET10_0", symbols);
+            Assert.Contains("PROJECT_FLAG", symbols);
+            Assert.Equal(variant.GetProperty("configuration").GetString() == "Debug", declarations.Contains("T:DebugType"));
+            Assert.Equal(variant.GetProperty("requestedSymbols").GetString() == "EXTRA", declarations.Contains("T:ExtraType"));
+        }
+    }
+
+    [Fact]
+    public async Task ContextBundleUsesOneSnapshotEvenWhenLoadingInvalidatesIt()
+    {
+        var project = Write("App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+              <ItemGroup><Compile Include="../Shared/*.cs" /></ItemGroup>
+            </Project>
+            """);
+        Write("Shared/External.cs", "public class External { }");
+        Write("App/Contract.cs", "public class Contract { public void Run() { } }");
+        var bundle = Serialize(await analysis.GetContextBundleAsync(project, "T:Contract", "App", "understand", 50, CancellationToken.None));
+
+        var sections = bundle.GetProperty("data").GetProperty("sections").EnumerateObject().ToArray();
+        Assert.Equal(3, sections.Length);
+        Assert.All(sections, section => Assert.Equal(bundle.GetProperty("workspaceLoadedAt").GetDateTimeOffset(),
+            section.Value.GetProperty("workspaceLoadedAt").GetDateTimeOffset()));
+        var refreshed = await cache.GetHealthAsync(project, CancellationToken.None);
+        Assert.True(refreshed.ReloadedForThisCheck);
+        Assert.Equal(2, refreshed.ReloadCount);
+    }
+
+    [Fact]
+    public async Task DependenciesAndTestClassificationUseEvaluatedProjectMetadata()
+    {
+        Write("App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <Import Project="../Framework.props" />
+              <ItemGroup Condition="'$(Configuration)' == 'Never'">
+                <PackageReference Include="xunit" Version="2.0.0" />
+              </ItemGroup>
+            </Project>
+            """);
+        Write("Framework.props", """
+            <Project><PropertyGroup><FixtureFramework>net10.0</FixtureFramework>
+              <TargetFramework>$(FixtureFramework)</TargetFramework></PropertyGroup></Project>
+            """);
+        Write("App/Source.cs", "public class ProductionApi { }");
+        Write("Verification/Verification.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk"><Import Project="../Framework.props" /><Import Project="Test.props" /></Project>
+            """);
+        Write("Verification/Test.props", "<Project><PropertyGroup><IsTestProject>true</IsTestProject></PropertyGroup></Project>");
+        Write("Verification/Source.cs", "public class TestApi { }");
+        var workspace = Write("Fixture.slnx", """
+            <Solution><Project Path="App/App.csproj" /><Project Path="Verification/Verification.csproj" /></Solution>
+            """);
+
+        var dependencies = Serialize(await analysis.GetProjectDependenciesAsync(workspace, "App", false, 50, CancellationToken.None));
+        var app = Assert.Single(dependencies.GetProperty("data").GetProperty("projects").EnumerateArray());
+        Assert.Equal("net10.0", Assert.Single(app.GetProperty("targetFrameworks").EnumerateArray()).GetString());
+        Assert.Empty(app.GetProperty("packageReferences").EnumerateArray());
+        var overview = Serialize(await analysis.GetSolutionOverviewAsync(workspace, "Debug", null, 50, CancellationToken.None));
+        Assert.All(overview.GetProperty("data").EnumerateArray(), item =>
+            Assert.Equal("net10.0", Assert.Single(item.GetProperty("targetFrameworks").EnumerateArray()).GetString()));
+        var api = Serialize(await analysis.GetApiCompatibilityAsync(workspace, null, null, false, null, 50, CancellationToken.None));
+        Assert.Equal("App", Assert.Single(api.GetProperty("data").GetProperty("projects").EnumerateArray()).GetString());
+    }
+
+    [Fact]
+    public async Task NamespaceDependenciesIncludeTypeHeaders()
+    {
+        var project = Write("App/App.csproj", ProjectXml);
+        Write("App/Source.cs", """
+            namespace Library { public class Parent { } public interface IContract { } }
+            namespace Consumer { public class Child : Library.Parent, Library.IContract { } }
+            """);
+        var result = Serialize(await analysis.GetProjectDependenciesAsync(project, "App", true, 50, CancellationToken.None));
+        var edge = Assert.Single(result.GetProperty("data").GetProperty("namespaceEdges").EnumerateArray());
+        Assert.Equal("Consumer", edge.GetProperty("sourceNamespace").GetString());
+        Assert.Equal("Library", edge.GetProperty("targetNamespace").GetString());
+        Assert.Equal(2, edge.GetProperty("referenceCount").GetInt32());
+    }
+
+    [Fact]
+    public async Task ExtensionDiscoveryUsesTheReceiverProjectsReferences()
+    {
+        Write("App/App.csproj", ProjectXml.Replace("</Project>",
+            "<ItemGroup><ProjectReference Include=\"../Library/Library.csproj\" /></ItemGroup></Project>", StringComparison.Ordinal));
+        Write("Library/Library.csproj", ProjectXml);
+        Write("Noise/Noise.csproj", ProjectXml);
+        Write("App/Subject.cs", "public class Subject { }");
+        Write("Library/Extensions.cs", """
+            public static class LibraryExtensions {
+                public static void Referenced(this object value) { }
+                internal static void Inaccessible(this object value) { }
+            }
+            """);
+        Write("Noise/Extensions.cs", "public static class NoiseExtensions { public static void Unrelated(this object value) { } }");
+        var workspace = Write("Fixture.slnx", """
+            <Solution><Project Path="App/App.csproj" /><Project Path="Library/Library.csproj" /><Project Path="Noise/Noise.csproj" /></Solution>
+            """);
+        var result = Serialize(await analysis.GetMemberSurfaceAsync(workspace, "T:Subject", "App", null, "all", false,
+            true, null, true, "extensions", 1_000, CancellationToken.None));
+        var names = result.GetProperty("data").GetProperty("members").EnumerateArray()
+            .Select(member => member.GetProperty("symbol").GetProperty("id").GetString()).ToArray();
+        Assert.Contains("M:LibraryExtensions.Referenced(System.Object)", names);
+        Assert.DoesNotContain("M:LibraryExtensions.Inaccessible(System.Object)", names);
+        Assert.DoesNotContain("M:NoiseExtensions.Unrelated(System.Object)", names);
+    }
+
+    [Fact]
+    public async Task GeneratorInventoryClearsTruncatedOnTheLastPage()
+    {
+        var project = Write("Fixture.csproj", ProjectXml.Replace("</PropertyGroup>",
+            "<AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup>", StringComparison.Ordinal));
+        Write("Source.cs", """
+            using System.Runtime.InteropServices;
+            using System.Text.RegularExpressions;
+            public static partial class Fixture
+            {
+                [LibraryImport("unused")] public static partial int Entry();
+                [GeneratedRegex("abc")] public static partial Regex Pattern();
+            }
+            """);
+
+        async Task<JsonElement> GetPageAsync(string? cursor) => Serialize(await analysis.GetSourceGeneratorInventoryAsync(
+            project, null, null, null, false, cursor, 1, CancellationToken.None));
+
+        static string? GetHintName(JsonElement page) => Assert.Single(Assert.Single(page.GetProperty("data").GetProperty("projects")
+            .EnumerateArray()).GetProperty("generatedDocuments").EnumerateArray()).GetProperty("hintName").GetString();
+
+        var first = await GetPageAsync(null);
+        Assert.True(first.GetProperty("truncated").GetBoolean());
+        var cursor = Assert.IsType<string>(first.GetProperty("data").GetProperty("nextCursor").GetString());
+        var last = await GetPageAsync(cursor);
+        Assert.False(last.GetProperty("truncated").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, last.GetProperty("data").GetProperty("nextCursor").ValueKind);
+        Assert.Equal(1, last.GetProperty("data").GetProperty("pageOffset").GetInt32());
+        Assert.NotEqual(GetHintName(first), GetHintName(last));
+    }
+
+    [Theory]
+    [InlineData("M:Fixture.Entry", 1, 1, 1, false)]
+    [InlineData("M:Fixture.Entry", 2, 1, 1, true)]
+    [InlineData("M:Fixture.Entry", 2, 2, 2, false)]
+    [InlineData("M:Fixture.Branch", 1, 1, 1, true)]
+    [InlineData("M:Fixture.Branch", 1, 2, 2, false)]
+    public async Task CallHierarchyReportsTruncationOnlyWhenAnInScopeEdgeIsOmitted(
+        string symbol, int depth, int limit, int returned, bool truncated)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            public static class Fixture
+            {
+                public static void Entry() => Next();
+                public static void Branch() { Branch(); Terminal(); }
+                private static void Next() => Terminal();
+                private static void Terminal() { }
+            }
+            """);
+
+        var result = Serialize(await analysis.GetCallHierarchyAsync(project, symbol, null, "callees", depth, limit, CancellationToken.None));
+        Assert.Equal(truncated, result.GetProperty("truncated").GetBoolean());
+        Assert.Equal(returned, result.GetProperty("data").GetProperty("edges").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("read", 1, 1, false)]
+    [InlineData("read,declaration", 1, 1, true)]
+    [InlineData("read,declaration", 2, 2, false)]
+    [InlineData("invocation", 1, 0, false)]
+    public async Task FindReferencesCountsOnlyDeclarationsSelectedByTheFilter(string kinds, int limit, int returned, bool truncated)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", "public class Fixture { public int Value; public int Run() => Value; }");
+        var result = Serialize(await analysis.FindReferencesAsync(project, "F:Fixture.Value", null, kinds, true, limit, CancellationToken.None));
+        Assert.Equal(truncated, result.GetProperty("truncated").GetBoolean());
+        Assert.Equal(returned, result.GetProperty("data").GetProperty("references").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task JsonApiBaselineReportsChangesToPublicConstantValuesAndOptionalDefaults()
+    {
+        const string api = """
+            public static class Contract
+            {
+                public const int Limit = LIMIT_VALUE;
+                public const string? Label = LABEL_VALUE;
+                public static void Run(int count = COUNT_VALUE, string? text = null) { }
+                public static void Scale(double ratio = RATIO_VALUE, double max = double.PositiveInfinity) { }
+            }
+            """;
+        var projectXml = ProjectXml.Replace("</PropertyGroup>", "<Nullable>enable</Nullable></PropertyGroup>", StringComparison.Ordinal);
+        var oldProject = Write("Old/Contract.csproj", projectXml);
+        Write("Old/Api.cs", api.Replace("LIMIT_VALUE", "1").Replace("LABEL_VALUE", "null").Replace("COUNT_VALUE", "2").Replace("RATIO_VALUE", "-0.0"));
+        var newProject = Write("New/Contract.csproj", projectXml);
+        Write("New/Api.cs", api.Replace("LIMIT_VALUE", "8").Replace("LABEL_VALUE", "\"set\"").Replace("COUNT_VALUE", "9").Replace("RATIO_VALUE", "0.0"));
+        var surface = Serialize(await analysis.GetApiCompatibilityAsync(oldProject, null, null, true, null, 50, CancellationToken.None))
+            .GetProperty("data").GetProperty("currentSurface");
+        var baseline = Write("Baseline.json", surface.GetRawText());
+        var comparison = Serialize(await analysis.GetApiCompatibilityAsync(newProject, null, baseline, false, null, 50, CancellationToken.None))
+            .GetProperty("data");
+
+        var changes = comparison.GetProperty("changes").EnumerateArray().ToArray();
+        Assert.Equal(4, changes.Length);
+        Assert.All(changes, change => Assert.Equal("NonBreaking", change.GetProperty("severity").GetString()));
+        Assert.Equal(0, comparison.GetProperty("counts").GetProperty("breaking").GetInt32());
+
+        JsonElement FindChange(string kind, string id) => Assert.Single(changes, change =>
+            change.GetProperty("change").GetString() == kind && change.GetProperty("current").GetProperty("id").GetString() == id);
+        var limit = FindChange("constant-value-changed", "F:Contract.Limit").GetProperty("current").GetProperty("constantValue");
+        Assert.Equal("int", limit.GetProperty("type").GetString());
+        Assert.Equal("8", limit.GetProperty("value").GetString());
+        var label = FindChange("constant-value-changed", "F:Contract.Label").GetProperty("baseline").GetProperty("constantValue");
+        Assert.Equal(JsonValueKind.Null, label.GetProperty("value").ValueKind);
+        var defaults = FindChange("optional-default-changed", "M:Contract.Run(System.Int32,System.String)").GetProperty("current")
+            .GetProperty("optionalParameterDefaults").EnumerateArray().ToArray();
+        Assert.Equal(0, defaults[0].GetProperty("ordinal").GetInt32());
+        Assert.Equal("9", defaults[0].GetProperty("defaultValue").GetProperty("value").GetString());
+        Assert.Equal(JsonValueKind.Null, defaults[1].GetProperty("defaultValue").GetProperty("value").ValueKind);
+        var scale = FindChange("optional-default-changed", "M:Contract.Scale(System.Double,System.Double)");
+        Assert.Equal("-0", scale.GetProperty("baseline").GetProperty("optionalParameterDefaults")[0].GetProperty("defaultValue").GetProperty("value").GetString());
+
+        var oldShape = surface.EnumerateArray().Select(item => item.EnumerateObject()
+            .Where(property => property.Name is not ("constantValue" or "optionalParameterDefaults"))
+            .ToDictionary(property => property.Name, property => property.Value)).ToArray();
+        var legacyBaseline = Write("Legacy.json", JsonSerializer.Serialize(oldShape));
+        var legacy = Serialize(await analysis.GetApiCompatibilityAsync(newProject, null, legacyBaseline, false, null, 50, CancellationToken.None));
+        Assert.Empty(legacy.GetProperty("data").GetProperty("changes").EnumerateArray());
+    }
+
     private static (int Line, int Column) FindPosition(string path, string marker)
     {
         var lines = File.ReadAllLines(path);

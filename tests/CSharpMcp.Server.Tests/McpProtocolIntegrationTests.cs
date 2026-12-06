@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
 using CSharpMcp.Infrastructure;
 using CSharpMcp.Tools;
@@ -30,7 +31,7 @@ public sealed class McpProtocolIntegrationTests
                 WorkingDirectory = testRoot.FullName,
                 EnvironmentVariables = new Dictionary<string, string?>
                 {
-                    ["CSHARPMCP_LOG_DIRECTORY"] = Path.Combine(testRoot.FullName, "logs"),
+                    ["CSHARPMCP_LOG_DIRECTORY"] = GetTestLogDirectory(),
                     ["CSHARPMCP_TOOL_GROUPS"] = ""
                 }
             });
@@ -326,6 +327,7 @@ public sealed class McpProtocolIntegrationTests
             Arguments = [serverAssemblyPath],
             EnvironmentVariables = new Dictionary<string, string?>
             {
+                ["CSHARPMCP_TOOL_GROUPS"] = "",
                 ["CSHARPMCP_LOG_DIRECTORY"] = GetTestLogDirectory()
             },
             ShutdownTimeout = TimeSpan.FromSeconds(10)
@@ -336,6 +338,8 @@ public sealed class McpProtocolIntegrationTests
 
         Assert.Equal("2026-07-28", client.NegotiatedProtocolVersion);
         Assert.Equal("csharp-roslyn", client.ServerInfo.Name);
+        var informationalVersion = typeof(McpToolResponse).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+        Assert.Equal(informationalVersion.Split('+', 2)[0], client.ServerInfo.Version);
         Assert.Equal("C# Roslyn Code Intelligence", client.ServerInfo.Title);
         Assert.False(string.IsNullOrWhiteSpace(client.ServerInfo.Description));
 

@@ -224,6 +224,203 @@ public sealed class SemanticReliabilityTests : IDisposable
         });
     }
 
+    [Theory]
+    [InlineData("enabled", "!enabled", "read")]
+    [InlineData("index", "values[index]", "read")]
+    [InlineData("holder", "holder.Value", "read")]
+    [InlineData("value", "value = 4", "write")]
+    [InlineData("value", "value++", "readwrite")]
+    [InlineData("value", "Use(ref value)", "readwrite")]
+    [InlineData("value", "Assign(out value)", "write")]
+    public async Task ReferencesAndImpactDistinguishMutationsFromTheirOperands(string name, string excerpt, string kind)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            public class Fixture
+            {
+                private bool enabled;
+                private int index;
+                private int[] values = new int[1];
+                private class Holder { public int Value; }
+                private Holder holder = new Holder();
+                private int value;
+                public void Run()
+                {
+                    _ = !enabled;
+                    values[index] = 3;
+                    holder.Value = 3;
+                    value = 4;
+                    value++;
+                    Use(ref value);
+                    Assign(out value);
+                }
+                private static void Use(ref int n) => n++;
+                private static void Assign(out int n) => n = 0;
+            }
+            """);
+        var symbol = $"F:Fixture.{name}";
+        var references = Serialize(await analysis.FindReferencesAsync(project, symbol, null, null, false, 50, CancellationToken.None));
+        var impact = Serialize(await analysis.GetAffectedSymbolsAsync(project, symbol, null, 50, 50, 50, 50, 50, 50, CancellationToken.None));
+        foreach (var result in new[] { references, impact })
+        {
+            var item = Assert.Single(result.GetProperty("data").GetProperty("references").EnumerateArray(), entry =>
+                entry.GetProperty("location").GetProperty("excerpt").GetString()!.Contains(excerpt, StringComparison.Ordinal));
+            Assert.Equal(kind, Assert.Single(item.GetProperty("kinds").EnumerateArray()).GetString());
+        }
+    }
+
+    [Fact]
+    public async Task TypeUsageDistinguishesPublicSignaturesAndBoundRegistrationsFromMethodBodies()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            using System;
+            using System.Collections.Generic;
+            public class Service { }
+            public class Fixture
+            {
+                public Service PublicApi(Service service) => service;
+                private Service PrivateApi(Service service) => service;
+                private void Run()
+                {
+                    _ = typeof(Service);
+                    new List<Type>().Add(typeof(Service));
+                    AddSingleton<Service>();
+                }
+                private static void AddSingleton<T>() { }
+            }
+            internal class InternalContainer { public Service HiddenApi(Service service) => service; }
+            """);
+        var result = Serialize(await analysis.GetTypeUsageAsync(project, "T:Service", null, 50, CancellationToken.None));
+        var usages = result.GetProperty("data").GetProperty("usages").EnumerateArray().ToArray();
+        foreach (var (excerpt, role) in new[]
+        {
+            ("PublicApi", "api-signature"), ("PrivateApi", "type-reference"), ("HiddenApi", "type-reference"),
+            ("_ = typeof", "type-reference"), ("List<Type>().Add", "type-reference"), ("AddSingleton<Service>", "di-registration-candidate")
+        })
+        {
+            var matching = usages.Where(usage => usage.GetProperty("location").GetProperty("excerpt").GetString()!
+                .Contains(excerpt, StringComparison.Ordinal)).ToArray();
+            Assert.NotEmpty(matching);
+            Assert.All(matching, usage => Assert.Equal(role, usage.GetProperty("role").GetString()));
+        }
+    }
+
+    [Fact]
+    public async Task CallHierarchyDistinguishesAndResolvesSameNamedLocalFunctions()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            public static class Fixture
+            {
+                public static void Run() { Left(); Right(); }
+                private static void Left() { void Local() => One(); Local(); }
+                private static void Right() { void Local() => Two(); Local(); }
+                private static void One() { }
+                private static void Two() { }
+            }
+            """);
+        var graph = Serialize(await analysis.GetCallHierarchyAsync(project, "M:Fixture.Run", null, "callees", 3, 50, CancellationToken.None));
+        var edges = graph.GetProperty("data").GetProperty("edges").EnumerateArray().ToArray();
+        var localEdges = edges.Where(edge => edge.GetProperty("from").GetProperty("id").GetString()!.StartsWith("L:", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(2, localEdges.Length);
+        Assert.Equal(2, localEdges.Select(edge => edge.GetProperty("from").GetProperty("id").GetString()).Distinct().Count());
+        Assert.Equal(new[] { "M:Fixture.One", "M:Fixture.Two" }, localEdges.Select(edge =>
+            edge.GetProperty("to").GetProperty("id").GetString()).Order().ToArray());
+        foreach (var edge in localEdges)
+        {
+            var id = edge.GetProperty("from").GetProperty("id").GetString()!;
+            var local = Serialize(await analysis.GetCallHierarchyAsync(project, id, null, "callees", 1, 50, CancellationToken.None));
+            Assert.Equal(id, local.GetProperty("data").GetProperty("root").GetProperty("id").GetString());
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 0, 1)]
+    [InlineData(true, 1, 2)]
+    public async Task AttributeInheritanceHonorsCloserDeclarations(bool allowMultiple, int derivedCount, int leafCount)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", $$"""
+            using System;
+            [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method, Inherited = true, AllowMultiple = {{(allowMultiple ? "true" : "false")}})]
+            public class MarkerAttribute : Attribute { public MarkerAttribute(int value) { } }
+            [Marker(1)] public class Parent { [Marker(3)] public virtual void Run() { } }
+            [Marker(2)] public class Child : Parent { [Marker(4)] public override void Run() { } }
+            public class Leaf : Child { public override void Run() { } }
+            """);
+        var result = Serialize(await analysis.GetAttributeUsageAsync(project, "T:MarkerAttribute", null, null, true, false, 50, CancellationToken.None));
+        var inherited = result.GetProperty("data").GetProperty("usages").EnumerateArray()
+            .Where(item => item.GetProperty("inherited").GetBoolean()).ToLookup(item => item.GetProperty("target").GetProperty("id").GetString());
+        Assert.Equal(derivedCount, inherited["T:Child"].Count());
+        Assert.Equal(derivedCount, inherited["M:Child.Run"].Count());
+        Assert.Equal(leafCount, inherited["T:Leaf"].Count());
+        Assert.Equal(leafCount, inherited["M:Leaf.Run"].Count());
+        Assert.Contains(inherited["T:Leaf"], item => item.GetProperty("inheritedFrom").GetProperty("id").GetString() == "T:Child");
+        Assert.Contains(inherited["M:Leaf.Run"], item => item.GetProperty("inheritedFrom").GetProperty("id").GetString() == "M:Child.Run");
+    }
+
+    [Fact]
+    public async Task ConstructionOptionsReportInheritedRequirementsForEachConstructor()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            using System.Diagnostics.CodeAnalysis;
+            public class Parent
+            {
+                public required string Name { get; init; }
+                public virtual required string Code { get; init; }
+            }
+            public class Child : Parent
+            {
+                public override required string Code { get; init; }
+                public Child() { }
+                [SetsRequiredMembers] public Child(string name) { Name = name; Code = name; }
+            }
+            """);
+        var result = Serialize(await analysis.GetConstructionOptionsAsync(project, "T:Child", null, null, 50, CancellationToken.None));
+        var data = result.GetProperty("data");
+        var memberIds = data.GetProperty("requiredMembers").EnumerateArray().Select(member => member.GetProperty("id").GetString()).Order().ToArray();
+        Assert.Equal(new[] { "P:Child.Code", "P:Parent.Name" }, memberIds);
+        var constructors = data.GetProperty("constructors").EnumerateArray().ToArray();
+        var annotated = Assert.Single(constructors, constructor => constructor.GetProperty("setsRequiredMembers").GetBoolean());
+        Assert.Empty(annotated.GetProperty("requiredMemberIds").EnumerateArray());
+        var ordinary = Assert.Single(constructors, constructor => !constructor.GetProperty("setsRequiredMembers").GetBoolean());
+        Assert.Equal(memberIds, ordinary.GetProperty("requiredMemberIds").EnumerateArray().Select(item => item.GetString()).Order().ToArray());
+    }
+
+    [Fact]
+    public async Task SignatureOnlySourceOmitsTypeAndExpressionBodies()
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        Write("Source.cs", """
+            public class Sample { public Sample() => System.GC.KeepAlive(this); public int Body() => 47; }
+            public record Item(int Value) { public int Body() => 801; }
+            public record Empty(int Value);
+            """);
+        var result = Serialize(await analysis.GetSymbolSourceAsync(project, ["T:Sample", "M:Sample.#ctor", "T:Item", "T:Empty"],
+            null, false, 30, 2_000, CancellationToken.None));
+        var sources = result.GetProperty("data").GetProperty("items").EnumerateArray().Select(item =>
+            Assert.Single(item.GetProperty("declarations").EnumerateArray()).GetProperty("source").GetString()!.Trim()).ToArray();
+        Assert.Equal(new[] { "public class Sample", "public Sample()", "public record Item(int Value)", "public record Empty(int Value);" }, sources);
+    }
+
+    [Theory]
+    [InlineData(2_000, false)]
+    [InlineData(2_001, true)]
+    public async Task TestImpactReportsWhenItsReferenceScanIsIncomplete(int references, bool truncated)
+    {
+        var project = Write("Fixture.csproj", ProjectXml);
+        var calls = string.Concat(Enumerable.Repeat("Changed();\n", references));
+        Write("Source.cs", "public class Fixture { public static void Changed() { } public static void Run() { " + calls + " } }");
+        var result = Serialize(await analysis.GetTestImpactAsync(project, ["M:Fixture.Changed"], null, null, 1, 50, CancellationToken.None));
+        Assert.Equal(truncated, result.GetProperty("truncated").GetBoolean());
+        var data = result.GetProperty("data");
+        Assert.Equal(truncated, data.GetProperty("referencesTruncated").GetBoolean());
+        Assert.Equal(2_000, data.GetProperty("traversedReferences").GetInt32());
+        Assert.Empty(data.GetProperty("tests").EnumerateArray());
+    }
+
     private string Write(string relativePath, string text)
     {
         var path = Path.GetFullPath(relativePath, root);

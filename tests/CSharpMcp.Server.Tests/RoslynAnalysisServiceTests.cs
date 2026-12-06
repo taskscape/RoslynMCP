@@ -573,6 +573,7 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
     [ToolCoverage("diagnostics_delta")]
     public async Task DiagnosticsDeltaReportsAnIntroducedCompilerError()
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var baselineResult = await analysisService.GetDiagnosticsDeltaAsync(
             GetProjectPath(),
             baselineToken: null,
@@ -580,13 +581,26 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
             minimumSeverity: "error",
             includeAnalyzers: false,
             maxResults: 100,
-            CancellationToken.None);
+            timeout.Token);
         using var baselineJson = JsonDocument.Parse(JsonSerializer.Serialize(baselineResult));
         var token = baselineJson.RootElement.GetProperty("Data").GetProperty("baselineToken").GetString();
         Assert.NotNull(token);
 
-        File.AppendAllText(GetServicesPath(), Environment.NewLine + "public sealed class BrokenType { public MissingType Value { get; } = null!; }");
-        await Task.Delay(500);
+        const string brokenDeclaration = "public sealed class BrokenType { public MissingType Value { get; } = null!; }";
+        var sourcePath = GetServicesPath();
+        await File.AppendAllTextAsync(sourcePath, Environment.NewLine + brokenDeclaration, timeout.Token);
+        while (true)
+        {
+            var snapshot = await workspaceCache.GetSnapshotAsync(GetProjectPath(), timeout.Token);
+            var document = Assert.Single(snapshot.Solution.Projects.SelectMany(project => project.Documents),
+                document => document.FilePath == sourcePath);
+            if ((await document.GetTextAsync(timeout.Token)).ToString().Contains(brokenDeclaration, StringComparison.Ordinal))
+            {
+                break;
+            }
+
+            await Task.Delay(50, timeout.Token);
+        }
 
         var delta = await analysisService.GetDiagnosticsDeltaAsync(
             GetProjectPath(),
@@ -595,7 +609,7 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
             minimumSeverity: "error",
             includeAnalyzers: false,
             maxResults: 100,
-            CancellationToken.None);
+            timeout.Token);
 
         var json = JsonSerializer.Serialize(delta);
         Assert.Contains("CS0246", json, StringComparison.Ordinal);
@@ -1099,6 +1113,11 @@ public sealed class RoslynAnalysisServiceTests : IDisposable
         var store = new SolutionTrustStore(trustPath, NullLogger<SolutionTrustStore>.Instance);
         Assert.Empty(store.List());
         Assert.True(store.Trust(testRoot, persist: false).SessionTrusted);
+        var originalBytes = File.ReadAllBytes(trustPath);
+        Assert.ThrowsAny<ArgumentException>(() => store.Trust(testRoot, persist: true));
+        Assert.ThrowsAny<ArgumentException>(() => store.Revoke(testRoot));
+        Assert.Equal(originalBytes, File.ReadAllBytes(trustPath));
+        Assert.False(Assert.Single(store.List()).Persisted);
     }
 
     [Fact]

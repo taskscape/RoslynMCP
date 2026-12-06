@@ -452,7 +452,8 @@ internal sealed class SolutionWorkspaceCache : IDisposable
                     diagnostics,
                     DateTimeOffset.UtcNow,
                     loadOptions.Configuration,
-                    loadOptions.TargetFramework);
+                    loadOptions.TargetFramework,
+                    inputs.Projects);
                 lastLoadDuration = stopwatch.Elapsed;
                 reloadCount++;
                 previousWorkspace?.Release();
@@ -999,7 +1000,22 @@ internal sealed record WorkspaceSnapshot(
     IReadOnlyList<string> LoadDiagnostics,
     DateTimeOffset LoadedAt,
     string Configuration,
-    string? TargetFramework);
+    string? TargetFramework,
+    IReadOnlyDictionary<string, List<EvaluatedProjectMetadata>> EvaluatedProjects)
+{
+    public EvaluatedProjectMetadata? GetProjectMetadata(Project project)
+    {
+        if (project.FilePath is null || !EvaluatedProjects.TryGetValue(project.FilePath, out var variants))
+        {
+            return null;
+        }
+
+        return variants.Count == 1 ? variants[0] : variants.FirstOrDefault(variant =>
+            !string.IsNullOrEmpty(variant.TargetFramework) &&
+            (project.Name.EndsWith($"({variant.TargetFramework})", StringComparison.OrdinalIgnoreCase) ||
+             variant.TargetFramework.Equals(TargetFramework, StringComparison.OrdinalIgnoreCase)));
+    }
+}
 
 /// <summary>
 /// Selects one deterministic MSBuild configuration and optional target-framework evaluation.

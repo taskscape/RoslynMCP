@@ -14,9 +14,18 @@ namespace CSharpMcp.Workspace;
 internal sealed record EvaluatedProjectInputs(
     IReadOnlySet<string> Imports,
     IReadOnlySet<string> ExactPaths,
-    EvaluatedInputGlob[] Globs);
+    EvaluatedInputGlob[] Globs,
+    IReadOnlyDictionary<string, List<EvaluatedProjectMetadata>> Projects);
 
 internal sealed record EvaluatedInputGlob(string Directory, IMSBuildGlob Pattern);
+
+internal sealed record EvaluatedPackageReference(string Id, string? Version, string? PrivateAssets);
+
+internal sealed record EvaluatedProjectMetadata(
+    string TargetFramework,
+    string[] TargetFrameworks,
+    bool? IsTestProject,
+    EvaluatedPackageReference[] PackageReferences);
 
 internal static class EvaluatedProjectImports
 {
@@ -29,6 +38,7 @@ internal static class EvaluatedProjectImports
         var imports = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var exactPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var inputGlobs = new List<EvaluatedInputGlob>();
+        var evaluatedProjects = new Dictionary<string, List<EvaluatedProjectMetadata>>(StringComparer.OrdinalIgnoreCase);
         var properties = new Dictionary<string, string>(workspaceProperties, StringComparer.OrdinalIgnoreCase)
         {
             ["DesignTimeBuild"] = "true",
@@ -50,6 +60,13 @@ internal static class EvaluatedProjectImports
             try
             {
                 var project = new MSBuildProject(path, globalProperties, null, collection, ProjectLoadSettings.IgnoreMissingImports);
+                if (!evaluatedProjects.TryGetValue(path, out var variants))
+                {
+                    variants = [];
+                    evaluatedProjects.Add(path, variants);
+                }
+
+                variants.Add(ReadProjectMetadata(project));
                 var resolved = project.Imports;
                 var importedFiles = resolved.Select(import => import.ImportedProject).ToArray();
                 imports.UnionWith(importedFiles.Select(file => file.FullPath));
@@ -63,8 +80,11 @@ internal static class EvaluatedProjectImports
                 }
 
                 var projectDirectory = Path.GetDirectoryName(project.FullPath)!;
+                // An absent reference excluded by an Exists condition still needs a file stamp.
+                var projectReferences = project.GetItemsIgnoringCondition("ProjectReference").Select(item => item.EvaluatedInclude);
                 var evaluatedPaths = project.GetItems("Reference").Select(item => item.GetMetadataValue("HintPath"))
                     .Concat(project.GetItems("Analyzer").Select(item => item.EvaluatedInclude))
+                    .Concat(projectReferences)
                     .Append(project.GetPropertyValue("ProjectAssetsFile"));
                 foreach (var evaluatedPath in evaluatedPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
                 {
@@ -99,7 +119,27 @@ internal static class EvaluatedProjectImports
             }
         }
 
-        return new EvaluatedProjectInputs(imports, exactPaths, inputGlobs.ToArray());
+        return new EvaluatedProjectInputs(imports, exactPaths, inputGlobs.ToArray(), evaluatedProjects);
+    }
+
+    private static EvaluatedProjectMetadata ReadProjectMetadata(MSBuildProject project)
+    {
+        var framework = project.GetPropertyValue("TargetFramework");
+        var frameworks = project.GetPropertyValue("TargetFrameworks")
+            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var isTestProject = bool.TryParse(project.GetPropertyValue("IsTestProject"), out var isTest) ||
+                            bool.TryParse(project.GetPropertyValue("TestProject"), out isTest)
+            ? isTest : (bool?)null;
+        var centralVersions = project.GetItems("PackageVersion").GroupBy(item => item.EvaluatedInclude, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Last().GetMetadataValue("Version"), StringComparer.OrdinalIgnoreCase);
+        var packages = project.GetItems("PackageReference").OrderBy(item => item.EvaluatedInclude, StringComparer.OrdinalIgnoreCase)
+            .Select(item => new EvaluatedPackageReference(item.EvaluatedInclude,
+                new[] { item.GetMetadataValue("VersionOverride"), item.GetMetadataValue("Version"), centralVersions.GetValueOrDefault(item.EvaluatedInclude) }
+                    .FirstOrDefault(version => !string.IsNullOrEmpty(version)),
+                item.HasMetadata("PrivateAssets") ? item.GetMetadataValue("PrivateAssets") : null))
+            .ToArray();
+        return new EvaluatedProjectMetadata(framework,
+            frameworks.Length == 0 && framework.Length != 0 ? [framework] : frameworks, isTestProject, packages);
     }
 
     private static void ReadImportInputs(

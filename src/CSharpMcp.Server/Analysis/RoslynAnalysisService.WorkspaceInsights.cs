@@ -146,14 +146,16 @@ internal sealed partial class RoslynAnalysisService
             });
         }
 
+        var nextOffset = pageOffset + returnedDocuments;
+        var hasMore = nextOffset < totalDocuments;
         var data = new
         {
             generatorFilter = generatorName,
             generatedDocumentFilter = generatedDocumentId,
             includeGeneratedSourceExcerpt,
             pageOffset,
-            nextCursor = pageOffset + returnedDocuments < totalDocuments
-                ? CreateCursor("source-generator-inventory", cursorFingerprint, pageOffset + returnedDocuments)
+            nextCursor = hasMore
+                ? CreateCursor("source-generator-inventory", cursorFingerprint, nextOffset)
                 : null,
             projects = projectResults,
             limitations = new[]
@@ -162,7 +164,7 @@ internal sealed partial class RoslynAnalysisService
                 "Generated excerpts are deliberately capped and full generated files are never returned by this tool."
             }
         };
-        return Wrap(data, returnedDocuments, totalDocuments > returnedDocuments, snapshot);
+        return Wrap(data, returnedDocuments, hasMore, snapshot);
     }
 
     private static Func<Project, CancellationToken, ValueTask<ImmutableArray<Diagnostic>>>? BindGeneratorDiagnostics()
@@ -187,7 +189,8 @@ internal sealed partial class RoslynAnalysisService
         string[]? targetFrameworks,
         string? documentPath,
         int maxResults,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeEvaluatedSymbols = false)
     {
         ArgumentNullException.ThrowIfNull(symbolSets);
         if (symbolSets.Length is < 1 or > 16)
@@ -226,7 +229,10 @@ internal sealed partial class RoslynAnalysisService
 
                 foreach (var symbolSet in symbolSets)
                 {
-                    var symbols = ParsePreprocessorSymbols(symbolSet);
+                    var requestedSymbols = ParsePreprocessorSymbols(symbolSet);
+                    var symbols = includeEvaluatedSymbols
+                        ? parseOptions.PreprocessorSymbolNames.Concat(requestedSymbols).Distinct(StringComparer.Ordinal).ToArray()
+                        : requestedSymbols;
                     var variantProject = project.WithParseOptions(parseOptions.WithPreprocessorSymbols(symbols));
                     var compilation = await variantProject.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
                     var allDiagnostics = compilation?.GetDiagnostics(cancellationToken)
@@ -322,6 +328,7 @@ internal sealed partial class RoslynAnalysisService
             documentPath,
             requestedConfigurations,
             requestedTargetFrameworks,
+            includeEvaluatedSymbols,
             variants,
             limitation = "Each target framework and Configuration is a separate MSBuildWorkspace evaluation; missing SDKs, workloads, feeds, or generated prerequisites remain visible in workspaceLoadDiagnostics."
         };

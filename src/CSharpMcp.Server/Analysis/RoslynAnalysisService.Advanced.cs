@@ -48,7 +48,7 @@ internal sealed partial class RoslynAnalysisService
         CancellationToken cancellationToken)
     {
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
-        var projects = SelectProjects(snapshot.Solution, projectName).Where(project => !IsTestProject(project)).ToArray();
+        var projects = SelectProjects(snapshot.Solution, projectName).Where(project => !IsTestProject(snapshot, project)).ToArray();
         List<ApiSurfaceItem> current;
         IReadOnlyList<ApiSurfaceItem>? baseline = null;
         OfficialApiCompatResult? officialApiCompat = null;
@@ -88,6 +88,7 @@ internal sealed partial class RoslynAnalysisService
             .ToList();
         var limit = BoundLimit(maxResults);
         var changes = new List<object>();
+        int? baselineApiCount = null;
         if (baseline is not null)
         {
             var currentById = current.ToDictionary(GetApiSurfaceKey);
@@ -101,6 +102,13 @@ internal sealed partial class RoslynAnalysisService
                         ? projects[0].Name
                         : item.Project ?? string.Empty;
                 var matchingAssembly = officialApiCompat is not null ? projects[0].AssemblyName : item.AssemblyName;
+                if (!string.IsNullOrWhiteSpace(projectName) &&
+                    (!assembliesByProject.TryGetValue(matchingProject, out var selectedAssemblies) ||
+                     matchingAssembly is not null && !selectedAssemblies.Contains(matchingAssembly, StringComparer.Ordinal)))
+                {
+                    continue;
+                }
+
                 if (matchingAssembly is null && assembliesByProject.TryGetValue(matchingProject, out var assemblyNames))
                 {
                     if (assemblyNames.Length > 1)
@@ -114,6 +122,7 @@ internal sealed partial class RoslynAnalysisService
                 baselineById.TryAdd((matchingProject, matchingAssembly, item.Id), item);
             }
 
+            baselineApiCount = baselineById.Count;
             foreach (var (_, item) in baselineById.Where(entry => !currentById.ContainsKey(entry.Key)))
             {
                 changes.Add(new { severity = "Breaking", change = "removed", baseline = item, current = (ApiSurfaceItem?)null });
@@ -138,9 +147,20 @@ internal sealed partial class RoslynAnalysisService
                     !string.Equals(previous.ContractFingerprint, item.ContractFingerprint, StringComparison.Ordinal) ||
                     !string.Equals(previous.Signature, item.Signature, StringComparison.Ordinal) ||
                     previous.MemberContract is { } previousContract && item.MemberContract is { } currentContract &&
-                        !JsonElement.DeepEquals(previousContract, currentContract))
+                        !JsonElement.DeepEquals(previousContract, currentContract) ||
+                    previous.DelegateSignature is { } previousDelegate &&
+                        (item.DelegateSignature is not { } currentDelegate || !JsonElement.DeepEquals(previousDelegate, currentDelegate)))
                 {
                     changes.Add(new { severity = "Breaking", change = "contract-changed", baseline = previous, current = item });
+                }
+                else if (previous.ConstantValue is { } constant && constant != item.ConstantValue)
+                {
+                    changes.Add(new { severity = "NonBreaking", change = "constant-value-changed", baseline = previous, current = item });
+                }
+                else if (previous.OptionalParameterDefaults is { } defaults &&
+                         !defaults.SequenceEqual(item.OptionalParameterDefaults ?? []))
+                {
+                    changes.Add(new { severity = "NonBreaking", change = "optional-default-changed", baseline = previous, current = item });
                 }
             }
         }
@@ -161,7 +181,7 @@ internal sealed partial class RoslynAnalysisService
             projects = projects.Select(project => project.Name).ToArray(),
             currentApiCount = current.Count,
             baselinePath,
-            baselineApiCount = baseline?.Count,
+            baselineApiCount,
             changes = baseline is null ? [] : orderedChanges.Skip(pageOffset).Take(limit).ToArray(),
             counts = new
             {
@@ -180,7 +200,7 @@ internal sealed partial class RoslynAnalysisService
                 : null,
             officialApiCompat,
             compatibilityEngine = officialApiCompat is null ? "structured-surface" : "Microsoft.DotNet.ApiCompat.Tool",
-            baselineFormat = "JSON baselines use the structured surface comparison. Regenerate older JSON baselines that omitted implicit class constructors. DLL baselines additionally run Microsoft's official ApiCompat rules against an emitted current assembly."
+            baselineFormat = "JSON baselines use the structured surface comparison. Regenerate older JSON baselines that omitted implicit class constructors, constant values, or optional defaults. Constant and optional-default changes can affect recompiled callers and are reported separately from signature changes. DLL baselines additionally run Microsoft's official ApiCompat rules against an emitted current assembly."
         };
         return Wrap(data, pageReturned, pageOffset + pageReturned < pageTotal, snapshot);
     }
@@ -536,7 +556,7 @@ internal sealed partial class RoslynAnalysisService
         var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var sections = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            ["symbol"] = await GetSymbolInfoAsync(workspacePath, symbolQuery, projectName, limit, cancellationToken).ConfigureAwait(false)
+            ["symbol"] = await GetSymbolInfoAsync(snapshot, symbolQuery, projectName, limit, cancellationToken).ConfigureAwait(false)
         };
         if (normalizedProfile == "understand")
         {
@@ -544,20 +564,20 @@ internal sealed partial class RoslynAnalysisService
             if (symbol is INamedTypeSymbol)
             {
                 sections["members"] = await GetMemberSurfaceAsync(
-                     workspacePath, symbolQuery, projectName, null, "non-private", includeInherited: false,
+                     snapshot, symbolQuery, projectName, null, "non-private", includeInherited: false,
                      includeExplicitInterfaceImplementations: true, memberName: null,
                      includeApplicableExtensionMethods: false, mode: "all", limit, cancellationToken).ConfigureAwait(false);
                 sections["inheritance"] = await GetInheritanceGraphAsync(
-                    workspacePath, symbolQuery, projectName, "both", 1, includeInterfaces: true, limit, cancellationToken).ConfigureAwait(false);
+                    snapshot, symbolQuery, projectName, "both", 1, includeInterfaces: true, limit, cancellationToken).ConfigureAwait(false);
             }
         }
         else if (normalizedProfile == "contract-change")
         {
-            sections["references"] = await FindReferencesAsync(workspacePath, symbolQuery, projectName, null, false, limit, cancellationToken).ConfigureAwait(false);
-            sections["implementations"] = await GetImplementationMapAsync(workspacePath, symbolQuery, projectName, limit, cancellationToken).ConfigureAwait(false);
+            sections["references"] = await FindReferencesAsync(snapshot, symbolQuery, projectName, null, false, limit, cancellationToken).ConfigureAwait(false);
+            sections["implementations"] = await GetImplementationMapAsync(snapshot, symbolQuery, projectName, limit, cancellationToken).ConfigureAwait(false);
             var impactLimit = Math.Min(limit, 10);
             sections["impact"] = await GetAffectedSymbolsAsync(
-                workspacePath,
+                snapshot,
                 symbolQuery,
                 projectName,
                 impactLimit,
@@ -571,8 +591,8 @@ internal sealed partial class RoslynAnalysisService
         else
         {
             sections["callHierarchy"] = await GetCallHierarchyAsync(
-                workspacePath, symbolQuery, projectName, "both", 2, limit, cancellationToken).ConfigureAwait(false);
-            sections["references"] = await FindReferencesAsync(workspacePath, symbolQuery, projectName, null, false, limit, cancellationToken).ConfigureAwait(false);
+                snapshot, symbolQuery, projectName, "both", 2, limit, cancellationToken).ConfigureAwait(false);
+            sections["references"] = await FindReferencesAsync(snapshot, symbolQuery, projectName, null, false, limit, cancellationToken).ConfigureAwait(false);
         }
 
         return Wrap(new
@@ -664,7 +684,24 @@ internal sealed partial class RoslynAnalysisService
                 symbol.IsOverride,
                 symbol.IsSealed,
                 details = DescribeApiMemberContract(symbol)
-            }, ApiJsonOptions))
+            }, ApiJsonOptions),
+            symbol is INamedTypeSymbol { DelegateInvokeMethod: { } invoke }
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    returnType = invoke.ReturnType.ToDisplayString(SignatureTypeArgumentFormat),
+                    refKind = invoke.RefKind.ToString(),
+                    parameters = invoke.Parameters.Select(parameter => new
+                    {
+                        parameter.Name,
+                        type = parameter.Type.ToDisplayString(SignatureTypeArgumentFormat),
+                        refKind = parameter.RefKind.ToString(),
+                        parameter.IsOptional,
+                        parameter.IsParams
+                    }).ToArray()
+                }, ApiJsonOptions)
+                : null,
+            symbol is IFieldSymbol { HasConstantValue: true } field ? DescribeApiValue(field.Type, field.ConstantValue) : null,
+            DescribeApiOptionalDefaults(symbol))
         {
             AbstractMemberContainingTypeId = symbol is not INamedTypeSymbol && symbol.IsAbstract && symbol.ContainingType is { } declaringType
                 ? SymbolResolver.GetStableId(declaringType)
@@ -714,6 +751,33 @@ internal sealed partial class RoslynAnalysisService
         parameter.IsOptional,
         parameter.IsParams
     }).ToArray();
+
+    private static IReadOnlyList<ApiParameterDefault>? DescribeApiOptionalDefaults(ISymbol symbol)
+    {
+        var parameters = symbol switch
+        {
+            IMethodSymbol method => method.Parameters,
+            IPropertySymbol property => property.Parameters,
+            INamedTypeSymbol { DelegateInvokeMethod: { } invoke } => invoke.Parameters,
+            _ => default
+        };
+        return parameters.IsDefault ? null : parameters
+            .Where(parameter => parameter.IsOptional && parameter.HasExplicitDefaultValue)
+            .Select(parameter => new ApiParameterDefault(parameter.Ordinal, DescribeApiValue(parameter.Type, parameter.ExplicitDefaultValue)))
+            .ToArray();
+    }
+
+    private static ApiValue DescribeApiValue(ITypeSymbol type, object? value) => new(
+        type.ToDisplayString(SignatureTypeArgumentFormat),
+        value?.GetType().FullName,
+        value switch
+        {
+            DateTime date => date.ToString("O", CultureInfo.InvariantCulture),
+            double number => number.ToString("R", CultureInfo.InvariantCulture),
+            float number => number.ToString("R", CultureInfo.InvariantCulture),
+            IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+            _ => value?.ToString()
+        });
 
     /// <summary>
     /// Produces deterministic generic-constraint text for baseline comparisons.
@@ -1082,11 +1146,18 @@ internal sealed partial class RoslynAnalysisService
         IReadOnlyList<string>? TypeParameterConstraints = null,
         string? ContractFingerprint = null,
         string? AssemblyName = null,
-        JsonElement? MemberContract = null)
+        JsonElement? MemberContract = null,
+        JsonElement? DelegateSignature = null,
+        ApiValue? ConstantValue = null,
+        IReadOnlyList<ApiParameterDefault>? OptionalParameterDefaults = null)
     {
         [JsonIgnore]
         public string? AbstractMemberContainingTypeId { get; init; }
     }
+
+    private sealed record ApiValue(string Type, string? ValueType, string? Value);
+
+    private sealed record ApiParameterDefault(int Ordinal, ApiValue DefaultValue);
 
     private sealed record OfficialApiCompatResult(
         string Engine,

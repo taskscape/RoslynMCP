@@ -1,14 +1,16 @@
-function Find-ClientCommand
+function Get-ClientCommands
 {
     param([Parameter(Mandatory)][string] $Name)
 
-    $command = Get-Command -Name $Name -All -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandType -in @('Application', 'ExternalScript') } |
-        Select-Object -First 1
-    if ($command -or $Name -notin @('codex', 'claude'))
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($command in (Get-Command -Name $Name -All -ErrorAction SilentlyContinue))
     {
-        return $command
+        if ($command.CommandType -in @('Application', 'ExternalScript') -and $seen.Add($command.Source))
+        {
+            $command
+        }
     }
+    if ($Name -notin @('codex', 'claude')) { return }
 
     $candidatePaths = @(
         if ($Name -eq 'codex' -and $env:LOCALAPPDATA)
@@ -36,10 +38,7 @@ function Find-ClientCommand
     foreach ($candidatePath in $candidatePaths)
     {
         $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
-        if ($command)
-        {
-            return $command
-        }
+        if ($command -and $seen.Add($command.Source)) { $command }
     }
 
     if ($Name -eq 'codex')
@@ -61,13 +60,17 @@ function Find-ClientCommand
             {
                 $candidatePath = Join-Path $package.InstallLocation 'app\resources\codex.exe'
                 $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
-                if ($command)
-                {
-                    return $command
-                }
+                if ($command -and $seen.Add($command.Source)) { $command }
             }
         }
     }
+}
+
+function Find-ClientCommand
+{
+    param([Parameter(Mandatory)][string] $Name)
+
+    Get-ClientCommands -Name $Name | Select-Object -First 1
 }
 
 function Enter-ClientRegistrationLock
@@ -240,6 +243,13 @@ try {
     $commandOutput = @(& $invocation.Command @clientArguments 2>&1)
     $commandSucceeded = $?
     $exitCode = if ($commandSucceeded -or $LASTEXITCODE -ne 0) { $LASTEXITCODE } else { 1 }
+    if ($commandOutput | Where-Object {
+        $_ -is [System.Management.Automation.ErrorRecord] -and
+        $_.Exception -is [System.Management.Automation.ApplicationFailedException]
+    })
+    {
+        $exitCode = 25304
+    }
     foreach ($line in $commandOutput)
     {
         if ($line -is [System.Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($line.ToString()) }
@@ -247,8 +257,12 @@ try {
     }
     exit $exitCode
 }
+catch [System.Management.Automation.ApplicationFailedException], [System.Management.Automation.CommandNotFoundException] {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 25304
+}
 catch {
-    [Console]::WriteLine($_.Exception.Message)
+    [Console]::Error.WriteLine($_.Exception.Message)
     exit -1
 }
 '@
@@ -270,6 +284,7 @@ catch {
     $job = $null
     $timedOut = $false
     $stdoutLines = @()
+    $stderrLines = @()
     try
     {
         $job = New-ClientCommandJob
@@ -289,7 +304,8 @@ catch {
         elseif ($standardOutput.Wait(2000) -and $standardError.Wait(2000))
         {
             $stdoutLines = @($standardOutput.Result -split '\r?\n' | Where-Object { $_ -ne '' })
-            $commandOutput = $stdoutLines + @($standardError.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+            $stderrLines = @($standardError.Result -split '\r?\n' | Where-Object { $_ -ne '' })
+            $commandOutput = $stdoutLines + $stderrLines
             $exitCode = $process.ExitCode
         }
         else
@@ -314,8 +330,12 @@ catch {
         }
     }
 
+    # A missing npm CLI entry point is a broken shim. Ordinary client errors retain ownership safeguards.
+    $missingNpmEntryPoint = $exitCode -ne 0 -and [IO.Path]::GetExtension($Command.Source) -in @('.cmd', '.ps1') -and
+        ($stderrLines -join " ") -match '(?im)Cannot find module [''"][^\r\n]*[\\/]node_modules[\\/](?:@openai[\\/]codex|@anthropic-ai[\\/]claude-code)[\\/]'
     return [pscustomobject]@{
         ExitCode = $exitCode
+        LaunchFailed = $exitCode -eq 25304 -or $missingNpmEntryPoint
         Output = $commandOutput
         StandardOutput = $stdoutLines
         TimedOut = $timedOut

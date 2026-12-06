@@ -41,11 +41,11 @@ internal sealed record RefactorPreviewDataSchema(string RefactorKind, JsonElemen
 
 internal sealed record DiagnosticsDeltaDataSchema(string BaselineToken, DateTimeOffset CapturedAt, JsonElement Counts, int? DiagnosticCount = null, IReadOnlyList<JsonElement>? Introduced = null, IReadOnlyList<JsonElement>? Resolved = null);
 
-internal sealed record TestImpactDataSchema(IReadOnlyList<JsonElement> Seeds, int MaxDepth, IReadOnlyList<JsonElement> Tests, int TraversedReferences, IReadOnlyList<string> Limitations);
+internal sealed record TestImpactDataSchema(IReadOnlyList<JsonElement> Seeds, int MaxDepth, IReadOnlyList<JsonElement> Tests, int TraversedReferences, IReadOnlyList<string> Limitations, bool? ReferencesTruncated = null);
 
 internal sealed record GeneratorInventoryDataSchema(bool IncludeGeneratedSourceExcerpt, int PageOffset, IReadOnlyList<JsonElement> Projects, IReadOnlyList<string> Limitations, string? GeneratorFilter = null, string? GeneratedDocumentFilter = null, string? NextCursor = null);
 
-internal sealed record ConditionalMatrixDataSchema(string Project, string? DocumentPath, IReadOnlyList<string> RequestedConfigurations, IReadOnlyList<string> RequestedTargetFrameworks, IReadOnlyList<JsonElement> Variants, string Limitation);
+internal sealed record ConditionalMatrixDataSchema(string Project, string? DocumentPath, IReadOnlyList<string> RequestedConfigurations, IReadOnlyList<string> RequestedTargetFrameworks, IReadOnlyList<JsonElement> Variants, string Limitation, bool? IncludeEvaluatedSymbols = null);
 
 internal sealed record WorkspaceHealthDataSchema(string NormalizedPath, string RootPath, DateTimeOffset SnapshotLoadedAt, string EvaluatedConfiguration, int ProjectCount, int DocumentCount, IReadOnlyList<string> ExpectedProjectPaths, IReadOnlyList<string> SkippedProjectPaths, string? EvaluatedTargetFramework = null);
 

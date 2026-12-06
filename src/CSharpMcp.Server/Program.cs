@@ -1,3 +1,4 @@
+using System.Reflection;
 using CSharpMcp.Analysis;
 using CSharpMcp.Infrastructure;
 using CSharpMcp.Tools;
@@ -35,6 +36,9 @@ try
         ContentRootPath = AppContext.BaseDirectory
     });
     var toolCatalogProfile = ToolCatalogProfile.FromEnvironment();
+    var serverAssembly = typeof(RoslynTools).Assembly;
+    var serverVersion = serverAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? serverAssembly.GetName().Version!.ToString();
     builder.Logging.ClearProviders();
     builder.Services.AddSerilog(Log.Logger, dispose: false);
 
@@ -50,7 +54,7 @@ try
             {
                 Name = "csharp-roslyn",
                 Title = "C# Roslyn Code Intelligence",
-                Version = "2.0.0",
+                Version = serverVersion.Split('+', 2)[0],
                 Description = "Read-only, compiler-accurate navigation, impact analysis, diagnostics, and workspace intelligence for C# solutions."
             };
             options.ServerInstructions = "Compiler-accurate Roslyn intelligence with no repository-writing tools. Call trust_solution before loading a repository because MSBuild evaluation and configured analyzers/source generators execute repository-controlled code. Use symbol_at_position or symbol_info before unfamiliar edits; context_bundle for bounded orientation; invocation_binding for overload questions; find_references, inheritance_graph, member_surface, affected_symbols, and rename_preview before contract changes; implementation_map before interface or handler changes; test_impact for focused test planning; diagnostics_delta and diagnostics after meaningful C# edits; workspace_health when completeness is uncertain. Tool results use the MCP 2.0 structured envelope directly: inspect data for tool-specific facts and metadata for returned, truncated, workspaceLoadedAt, and workspaceDiagnostics completeness fields. Results describe compile-time semantics only; still run repository builds and tests.";

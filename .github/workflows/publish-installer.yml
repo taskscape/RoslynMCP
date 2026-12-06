@@ -29,6 +29,10 @@ jobs:
         shell: pwsh
         run: ./scripts/Test-CSharpMcp.ps1
 
+      - name: Compile and smoke-test the installer
+        shell: pwsh
+        run: ./scripts/Build-Installer.ps1 -SkipTests
+
   release:
     name: Build and publish versioned installer
     needs: verify

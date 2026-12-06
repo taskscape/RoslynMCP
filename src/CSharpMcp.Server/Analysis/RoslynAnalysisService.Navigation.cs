@@ -199,9 +199,25 @@ internal sealed partial class RoslynAnalysisService
         bool includeApplicableExtensionMethods,
         string mode,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await GetMemberSurfaceAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, memberKinds, accessibility, includeInherited, includeExplicitInterfaceImplementations, memberName, includeApplicableExtensionMethods, mode, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetMemberSurfaceAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        string? memberKinds,
+        string accessibility,
+        bool includeInherited,
+        bool includeExplicitInterfaceImplementations,
+        string? memberName,
+        bool includeApplicableExtensionMethods,
+        string mode,
+        int maxResults,
         CancellationToken cancellationToken)
     {
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(snapshot.Solution, symbolQuery, projectName, cancellationToken).ConfigureAwait(false);
         if (symbol is not INamedTypeSymbol type)
         {
@@ -225,8 +241,10 @@ internal sealed partial class RoslynAnalysisService
             .Select(item => (item.Symbol, item.DeclaringType,
                 Relation: SymbolEqualityComparer.Default.Equals(item.DeclaringType, type) ? "declared" : "inherited"));
         var includeExtensions = includeApplicableExtensionMethods || normalizedMode == "extensions";
-        var extensionCandidates = includeExtensions
-            ? await FindApplicableExtensionMethodsAsync(snapshot.Solution, type, cancellationToken).ConfigureAwait(false)
+        var declaringProject = type.DeclaringSyntaxReferences.Select(reference => snapshot.Solution.GetDocument(reference.SyntaxTree)?.Project)
+            .FirstOrDefault(project => project is not null);
+        var extensionCandidates = includeExtensions && declaringProject is not null
+            ? await FindApplicableExtensionMethodsAsync(declaringProject, type, cancellationToken).ConfigureAwait(false)
             : [];
         var candidates = declaredCandidates.Concat(extensionCandidates)
             .Where(item => MatchesMemberSurfaceMode(item.Symbol, item.Relation, normalizedMode, memberName))
@@ -290,48 +308,46 @@ internal sealed partial class RoslynAnalysisService
     /// Finds source and metadata extension methods that Roslyn can reduce against the requested receiver type.
     /// </summary>
     private static async Task<IReadOnlyList<(ISymbol Symbol, INamedTypeSymbol DeclaringType, string Relation)>> FindApplicableExtensionMethodsAsync(
-        Solution solution,
+        Project project,
         INamedTypeSymbol receiverType,
         CancellationToken cancellationToken)
     {
         const int maximumMethodsInspected = 100_000;
         var inspected = 0;
         var results = new Dictionary<string, (ISymbol Symbol, INamedTypeSymbol DeclaringType, string Relation)>(StringComparer.Ordinal);
-        foreach (var project in solution.Projects)
+        var compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+        if (compilation is null)
         {
-            var compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-            if (compilation is null)
+            return [];
+        }
+
+        var assemblies = compilation.SourceModule.ReferencedAssemblySymbols
+            .Prepend(compilation.Assembly)
+            .Distinct<IAssemblySymbol>(SymbolEqualityComparer.Default);
+        foreach (var candidateType in assemblies.SelectMany(assembly => EnumerateNamespaceTypes(assembly.GlobalNamespace)))
+        {
+            if (!candidateType.IsStatic)
             {
                 continue;
             }
 
-            var assemblies = compilation.SourceModule.ReferencedAssemblySymbols
-                .Prepend(compilation.Assembly)
-                .Distinct<IAssemblySymbol>(SymbolEqualityComparer.Default);
-            foreach (var candidateType in assemblies.SelectMany(assembly => EnumerateNamespaceTypes(assembly.GlobalNamespace)))
+            foreach (var method in candidateType.GetMembers().OfType<IMethodSymbol>())
             {
-                if (!candidateType.IsStatic)
+                if (++inspected > maximumMethodsInspected)
+                {
+                    return results.Values.ToArray();
+                }
+
+                if (!method.IsExtensionMethod || !compilation.IsSymbolAccessibleWithin(method, compilation.Assembly) ||
+                    method.ReduceExtensionMethod(receiverType) is null)
                 {
                     continue;
                 }
 
-                foreach (var method in candidateType.GetMembers().OfType<IMethodSymbol>())
-                {
-                    if (++inspected > maximumMethodsInspected)
-                    {
-                        return results.Values.ToArray();
-                    }
-
-                    if (!method.IsExtensionMethod || method.ReduceExtensionMethod(receiverType) is null)
-                    {
-                        continue;
-                    }
-
-                    var relation = method.Locations.Any(static location => location.IsInSource)
-                        ? "applicable-source-extension"
-                        : "applicable-metadata-extension";
-                    results.TryAdd(SymbolResolver.GetStableId(method), (method, method.ContainingType, relation));
-                }
+                var relation = method.Locations.Any(static location => location.IsInSource)
+                    ? "applicable-source-extension"
+                    : "applicable-metadata-extension";
+                results.TryAdd(SymbolResolver.GetStableId(method), (method, method.ContainingType, relation));
             }
         }
 
@@ -400,6 +416,19 @@ internal sealed partial class RoslynAnalysisService
         int maxDepth,
         bool includeInterfaces,
         int maxResults,
+        CancellationToken cancellationToken) =>
+        await GetInheritanceGraphAsync(
+            await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false),
+            symbolQuery, projectName, direction, maxDepth, includeInterfaces, maxResults, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<object> GetInheritanceGraphAsync(
+        WorkspaceSnapshot snapshot,
+        string symbolQuery,
+        string? projectName,
+        string direction,
+        int maxDepth,
+        bool includeInterfaces,
+        int maxResults,
         CancellationToken cancellationToken)
     {
         var normalizedDirection = direction.Trim().ToLowerInvariant();
@@ -408,7 +437,6 @@ internal sealed partial class RoslynAnalysisService
             throw new ArgumentException("Direction must be ancestors, descendants, or both.", nameof(direction));
         }
 
-        var snapshot = await workspaceCache.GetSnapshotAsync(workspacePath, cancellationToken).ConfigureAwait(false);
         var symbol = await SymbolResolver.ResolveSingleAsync(snapshot.Solution, symbolQuery, projectName, cancellationToken).ConfigureAwait(false);
         if (symbol is not INamedTypeSymbol rootType)
         {
