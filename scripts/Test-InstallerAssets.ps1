@@ -388,7 +388,7 @@ if /I "%1 %2 %3"=="mcp get csharp_roslyn" (
   if "%FAKE_MCP_EXISTING%"=="changed-env" goto recovered
   if "%FAKE_MCP_EXISTING%"=="1" goto recovered
   if exist "%FAKE_MCP_LOG%.claude-added" goto recovered
-  echo No MCP server found with name: csharp_roslyn 1>&2
+  echo No MCP server named "csharp_roslyn". Configured servers: other_fixture 1>&2
   exit /b 1
 )
 echo CLAUDE %*>>"%FAKE_MCP_LOG%"
@@ -399,7 +399,7 @@ if /I "%2"=="remove" (
   exit /b 0
 )
 echo added>"%FAKE_MCP_LOG%.claude-added"
-if "%7"=="--env" echo all>"%FAKE_MCP_LOG%.claude-all"
+if "%5"=="--env" echo all>"%FAKE_MCP_LOG%.claude-all"
 exit /b 0
 :project_scope
 echo Scope: Project config
@@ -447,6 +447,15 @@ exit /b 0
         $env:FAKE_MCP_EXISTING = '0'
         $env:FAKE_MCP_SERVER = $fakeServerPath
         . (Join-Path $PSScriptRoot 'CSharpMcpClientRegistration.ps1')
+        $emptyClaudeProfile = [pscustomobject]@{
+            ExitCode = 1
+            TimedOut = $false
+            Output = @('No MCP server named "csharp_roslyn". Run `claude mcp add` to add one.')
+        }
+        if (-not (Test-ClientRegistrationAbsent -Result $emptyClaudeProfile))
+        {
+            throw 'The lookup did not recognize an empty Claude Code MCP configuration.'
+        }
         $originalInputEncoding = [Console]::InputEncoding
         try
         {
@@ -505,7 +514,7 @@ exit /b 0
     $recordedArguments = Get-Content -LiteralPath $fakeLog -Raw
     $expectedArguments = @(
         'CODEX mcp add csharp_roslyn --env CSHARPMCP_TOOL_GROUPS=all --',
-        'CLAUDE mcp add --transport stdio --scope user --env CSHARPMCP_TOOL_GROUPS=all csharp_roslyn --'
+        'CLAUDE mcp add --scope user --env CSHARPMCP_TOOL_GROUPS=all --transport stdio csharp_roslyn --'
     )
     foreach ($expectedArgument in $expectedArguments)
     {
@@ -1048,6 +1057,10 @@ Start-Sleep -Seconds 30
         $env:FAKE_MCP_SERVER = $fakeServerPath
 
         $codexDesktopRoot = Join-Path $temporaryRoot 'Codex MSIX package'
+        $claudeDesktopPackage = [pscustomobject]@{
+            PackageFamilyName = 'Claude_fixture'
+            Publisher = 'CN=Claude Desktop test publisher'
+        }
         function Get-AppxPackage
         {
             [CmdletBinding()]
@@ -1056,6 +1069,10 @@ Start-Sleep -Seconds 30
             if ($Name -eq 'OpenAI.Codex')
             {
                 [pscustomobject]@{ InstallLocation = $codexDesktopRoot }
+            }
+            elseif ($Name -eq 'Claude')
+            {
+                $claudeDesktopPackage
             }
         }
 
@@ -1124,6 +1141,39 @@ exit /b 1
         if (@($missingState.Registrations | Where-Object { $_.Status -eq 'client-not-found' }).Count -ne 2)
         {
             throw 'The registration helper did not record both clients as missing.'
+        }
+
+        $claudeFamily = $claudeDesktopPackage.PackageFamilyName
+        $desktopCli = Join-Path $env:LOCALAPPDATA "Claude-Data\$claudeFamily\claude-code\2.1.321\signed\claude.exe"
+        $unsignedCli = Join-Path $env:LOCALAPPDATA "Claude-Data\$claudeFamily\claude-code\2.1.322\unsigned\claude.exe"
+        $legacyDesktopCli = Join-Path $env:LOCALAPPDATA "Packages\$claudeFamily\LocalCache\Roaming\Claude\claude-code\2.1.320\claude.exe"
+        foreach ($cliPath in @($desktopCli, $unsignedCli, $legacyDesktopCli))
+        {
+            $null = [System.IO.Directory]::CreateDirectory((Split-Path -Parent $cliPath))
+            New-Item -ItemType File -Path $cliPath | Out-Null
+        }
+        function Get-AuthenticodeSignature
+        {
+            [CmdletBinding()]
+            param([string] $LiteralPath)
+
+            if ($LiteralPath -eq $unsignedCli)
+            {
+                [pscustomobject]@{ Status = 'NotSigned' }
+            }
+            else
+            {
+                [pscustomobject]@{
+                    Status = 'Valid'
+                    SignerCertificate = [pscustomobject]@{ Subject = $claudeDesktopPackage.Publisher }
+                }
+            }
+        }
+        $desktopCommands = @(Get-ClientCommands -Name claude)
+        if ($desktopCommands.Count -ne 2 -or $desktopCommands[0].Source -ne $desktopCli -or
+            $desktopCommands[1].Source -ne $legacyDesktopCli)
+        {
+            throw 'Claude discovery must find signed Desktop bundles in both data layouts.'
         }
     }
     finally

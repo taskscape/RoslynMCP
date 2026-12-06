@@ -1,3 +1,40 @@
+function Get-ClaudeDesktopCliPaths
+{
+    param([psobject] $Package)
+
+    if (-not $env:LOCALAPPDATA -or -not $Package.PackageFamilyName) { return }
+
+    try
+    {
+        # Setup can inherit another PowerShell version's module search path.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+    }
+    catch
+    {
+        return
+    }
+
+    $bundleRoots = @(
+        (Join-Path $env:LOCALAPPDATA "Claude-Data\$($Package.PackageFamilyName)\claude-code"),
+        (Join-Path $env:LOCALAPPDATA "Packages\$($Package.PackageFamilyName)\LocalCache\Roaming\Claude\claude-code")
+    )
+    foreach ($bundleRoot in $bundleRoots)
+    {
+        $bundledClients = Get-ChildItem -LiteralPath $bundleRoot -Filter 'claude.exe' -File -Depth 2 -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending
+        foreach ($client in $bundledClients)
+        {
+            # Desktop downloads the CLI to a user-writable cache. Verify its publisher before using it.
+            $signature = Get-AuthenticodeSignature -LiteralPath $client.FullName -ErrorAction SilentlyContinue
+            if ($signature -and $signature.Status -eq 'Valid' -and
+                $signature.SignerCertificate.Subject -eq $Package.Publisher)
+            {
+                $client.FullName
+            }
+        }
+    }
+}
+
 function Get-ClientCommands
 {
     param([Parameter(Mandatory)][string] $Name)
@@ -41,27 +78,32 @@ function Get-ClientCommands
         if ($command -and $seen.Add($command.Source)) { $command }
     }
 
-    if ($Name -eq 'codex')
+    $packageName = if ($Name -eq 'codex') { 'OpenAI.Codex' } else { 'Claude' }
+    try
     {
-        # The desktop app ships a CLI under its versioned MSIX installation directory.
-        try
+        $packages = Get-AppxPackage -Name $packageName -ErrorAction Stop
+    }
+    catch
+    {
+        # AppX discovery may be unavailable in the current PowerShell session.
+        return
+    }
+
+    foreach ($package in $packages)
+    {
+        $desktopPaths = if ($Name -eq 'claude')
         {
-            $packages = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop
+            Get-ClaudeDesktopCliPaths -Package $package
         }
-        catch
+        elseif ($package.InstallLocation)
         {
-            # AppX discovery may be unavailable in the current PowerShell session.
-            return
+            Join-Path $package.InstallLocation 'app\resources\codex.exe'
         }
 
-        foreach ($package in $packages)
+        foreach ($candidatePath in $desktopPaths)
         {
-            if ($package.InstallLocation)
-            {
-                $candidatePath = Join-Path $package.InstallLocation 'app\resources\codex.exe'
-                $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
-                if ($command -and $seen.Add($command.Source)) { $command }
-            }
+            $command = Get-Command -Name $candidatePath -CommandType Application -ErrorAction SilentlyContinue
+            if ($command -and $seen.Add($command.Source)) { $command }
         }
     }
 }
@@ -346,8 +388,13 @@ function Test-ClientRegistrationAbsent
 {
     param([psobject] $Result)
 
+    $missingServerResponse = '(?im)^[ \t]*(?:Error:[ \t]*)?(?:' +
+        'No MCP server named [''" ]*csharp_roslyn[''" ]* found\.?' +
+        '|No MCP server found with name:?[ ''"]*csharp_roslyn[''" ]*\.?' +
+        '|No MCP server named "csharp_roslyn"\.(?:[ \t]+(?:Configured servers:[^\r\n]*|Run `claude mcp add` to add one\.))?' +
+        ')[ \t\r]*$'
     return $Result.ExitCode -ne 0 -and -not $Result.TimedOut -and
-        ($Result.Output -join "`n") -match '(?im)^\s*(?:Error:\s*)?(?:No MCP server named [''" ]*csharp_roslyn[''" ]* found\.?|No MCP server found with name:?[ ''"]*csharp_roslyn[''" ]*\.?)\s*$'
+        ($Result.Output -join "`n") -match $missingServerResponse
 }
 
 function Write-RegistrationJson

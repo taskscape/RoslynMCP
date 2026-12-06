@@ -109,7 +109,7 @@ After the prerequisite gate, Setup performs these operations:
 3. Writes the resolved stdio command and selected tool catalog to `config\installation.ini`.
 4. Deploys canonical skill packages inside the application directory.
 5. Copies every missing skill into both `%USERPROFILE%\.agents\skills` for Codex and `%USERPROFILE%\.claude\skills` for Claude Code. A skill is considered installed only when its `SKILL.md` exists; complete existing skills are preserved byte-for-byte, while incomplete directories are populated without deleting unrelated files.
-6. Looks for `codex` and `claude` on the current user's `PATH`, then checks their default Windows installation locations, including the CLI bundled with the Codex desktop app.
+6. Looks for `codex` and `claude` on the current user's `PATH`, then checks their default Windows installation locations, including the CLIs bundled with Codex and Claude Desktop.
 7. Runs `mcp get csharp_roslyn` first and preserves an existing registration unchanged.
 8. When no registration exists, adds a user-level stdio registration pointing directly to the installed self-contained executable.
 9. Writes exact outcomes to `config\registration-state.json`. A missing client or failed registration is non-fatal and can be repaired later.

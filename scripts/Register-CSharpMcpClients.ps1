@@ -215,7 +215,7 @@ function Register-Client
     }
     else
     {
-        @('mcp', 'add', '--transport', 'stdio', '--scope', 'user')
+        @('mcp', 'add', '--scope', 'user')
     }
 
     if (-not [string]::IsNullOrWhiteSpace($ToolGroups))
@@ -225,7 +225,8 @@ function Register-Client
 
     if ($ClientName -eq 'Claude')
     {
-        $arguments += 'csharp_roslyn'
+        # End the variadic --env option before passing the server name.
+        $arguments += @('--transport', 'stdio', 'csharp_roslyn')
     }
 
     $arguments += @('--', $resolvedServerPath)
