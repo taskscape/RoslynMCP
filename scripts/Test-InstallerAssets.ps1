@@ -62,7 +62,7 @@ $requiredInstallerEvidence = @(
     'CreateDotNetSdkSelectionDirectory',
     'DotNetHostHasCompatibleSdk',
     'ProbeDotNetSdkHosts',
-    '-DotNetHostPath ""{code:GetDotNetSdkHostPath}""',
+    '-DotNetHostPath "'' + DotNetSdkHostPath',
     "'--version'",
     'Found .NET SDK compatible with global.json',
     'DownloadDotNetSdkInstaller',
@@ -105,12 +105,11 @@ foreach ($compilerDefine in @('DotNetSdkVersion', 'DotNetSdkRollForward', 'DotNe
     }
 }
 
-# Inno Setup invokes PrepareToInstall before it installs files or evaluates [Run].
-# Keeping the prerequisite in that event therefore gates both client registrations.
+# Inno Setup invokes PrepareToInstall before it installs files or enters ssPostInstall.
 if ($installerDefinition.IndexOf('function PrepareToInstall', [StringComparison]::Ordinal) -lt 0 -or
-    $installerDefinition.IndexOf('[Run]', [StringComparison]::Ordinal) -lt 0)
+    $installerDefinition.IndexOf('if (CurStep <> ssPostInstall)', [StringComparison]::Ordinal) -lt 0)
 {
-    throw 'The SDK prerequisite must use PrepareToInstall to gate the client-registration [Run] entries.'
+    throw 'The SDK prerequisite must use PrepareToInstall to gate post-install client registration.'
 }
 
 if ($buildHelper.IndexOf(".config\dotnet-tools.json", [StringComparison]::OrdinalIgnoreCase) -lt 0)

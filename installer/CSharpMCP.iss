@@ -128,9 +128,7 @@ Name: "{group}\CSharpMCP configuration"; Filename: "{app}\config"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Register-CSharpMcpClients.ps1"" -ServerPath ""{app}\server\{#ServerExeName}"" -StatePath ""{app}\config\registration-state.json"" -Client Both -InstallSkills"; StatusMsg: "Installing skills and registering CSharpMCP with Codex and Claude Code..."; Flags: runhidden waituntilterminated; Check: ShouldRunPostInstall and not WizardIsTaskSelected('alltools')
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Register-CSharpMcpClients.ps1"" -ServerPath ""{app}\server\{#ServerExeName}"" -StatePath ""{app}\config\registration-state.json"" -Client Both -InstallSkills -RestoreApiCompat -ToolGroups all -DotNetHostPath ""{code:GetDotNetSdkHostPath}"""; StatusMsg: "Installing skills and registering the complete CSharpMCP catalog..."; Flags: runhidden waituntilterminated; Check: ShouldRunPostInstall and WizardIsTaskSelected('alltools')
-Filename: "{app}\config\registration-state.json"; Description: "View MCP client registration results"; Flags: postinstall shellexec skipifsilent skipifdoesntexist
+Filename: "{app}\config\registration-state.json"; Description: "View MCP client registration results"; Flags: postinstall shellexec skipifsilent skipifdoesntexist; Check: CanViewRegistrationResults
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\scripts\Unregister-CSharpMcpClients.ps1"" -StatePath ""{app}\config\registration-state.json"" -RemoveInstallerState"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveCSharpMcpClientRegistrations"
@@ -143,14 +141,14 @@ Type: dirifempty; Name: "{localappdata}\CSharpMCP\logs"
 Type: dirifempty; Name: "{localappdata}\CSharpMCP"
 
 [Code]
+const
+  StatusDllInitFailed = -1073741502;
+  ClientRegistrationFailedExitCode = 10;
+
 var
   DotNetSdkDownloadPage: TDownloadWizardPage;
   DotNetSdkHostPath: String;
-
-function GetDotNetSdkHostPath(Param: String): String;
-begin
-  Result := DotNetSdkHostPath;
-end;
+  ClientRegistrationCompleted: Boolean;
 
 function CreateDotNetSdkSelectionDirectory(var SelectionDirectory: String): Boolean;
 var
@@ -368,4 +366,84 @@ function ShouldRunPostInstall(): Boolean;
 begin
   { The private switch supports package verification without changing client configuration. }
   Result := CompareText(ExpandConstant('{param:SKIPPOSTINSTALL|0}'), '1') <> 0;
+end;
+
+function RunClientRegistration(const PowerShellPath, Params: String; var StartupFailed: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  StartupFailed := True;
+  Log('Client registration command (run from Command Prompt to retry):');
+  Log('"' + PowerShellPath + '" ' + Params);
+  try
+    { Output redirection launches the host with CREATE_NO_WINDOW, including in interactive Setup. }
+    if not ExecAndLogOutput(PowerShellPath, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode, nil) then
+      Result := Format('Setup could not start %s (%d). %s', [ExtractFileName(PowerShellPath), ResultCode, SysErrorMessage(ResultCode)])
+    else
+    begin
+      StartupFailed := ResultCode = StatusDllInitFailed;
+      if ResultCode <> 0 then
+        Result := Format('%s exited with code 0x%.8x.', [ExtractFileName(PowerShellPath), ResultCode]);
+    end;
+  except
+    Result := GetExceptionMessage;
+  end;
+  if Result <> '' then
+    Log(Result);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  WindowsPowerShellPath, PowerShell7Path, Params, Failure: String;
+  StartupFailed: Boolean;
+begin
+  if (CurStep <> ssPostInstall) or not ShouldRunPostInstall() then
+    Exit;
+
+  WindowsPowerShellPath := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  PowerShell7Path := ExpandConstant('{pf64}\PowerShell\7\pwsh.exe');
+  Params := ExpandConstant(
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass' +
+    ' -File "{app}\scripts\Register-CSharpMcpClients.ps1"' +
+    ' -ServerPath "{app}\server\{#ServerExeName}"' +
+    ' -StatePath "{app}\config\registration-state.json" -Client Both -InstallSkills');
+  if WizardIsTaskSelected('alltools') then
+    Params := Params + ' -RestoreApiCompat -ToolGroups all -DotNetHostPath "' + DotNetSdkHostPath + '"';
+
+  WizardForm.StatusLabel.Caption := 'Installing skills and registering CSharpMCP with Codex and Claude Code...';
+  if FileExists(PowerShell7Path) then
+  begin
+    Failure := RunClientRegistration(PowerShell7Path, Params, StartupFailed);
+    if StartupFailed then
+    begin
+      Log('PowerShell 7 could not initialize. Retrying with Windows PowerShell.');
+      Failure := RunClientRegistration(WindowsPowerShellPath, Params, StartupFailed);
+    end;
+  end
+  else
+  begin
+    Failure := RunClientRegistration(WindowsPowerShellPath, Params, StartupFailed);
+  end;
+  ClientRegistrationCompleted := Failure = '';
+  if not ClientRegistrationCompleted then
+  begin
+    Log('Client registration failed. ' + Failure);
+    SuppressibleMsgBox('CSharpMCP files were installed, but client configuration did not finish.' + #13#10#13#10 +
+      Failure + #13#10#13#10 +
+      'To finish configuration, run the client registration command from the Setup log in Command Prompt.' + #13#10 +
+      ExpandConstant('{log}'), mbError, MB_OK, IDOK);
+  end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if ShouldRunPostInstall() and not ClientRegistrationCompleted then
+    Result := ClientRegistrationFailedExitCode;
+end;
+
+function CanViewRegistrationResults(): Boolean;
+begin
+  Result := ClientRegistrationCompleted;
 end;

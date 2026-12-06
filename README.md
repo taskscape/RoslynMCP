@@ -61,7 +61,7 @@ From the RoslynMCP checkout root, run the complete verification process in Power
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-CSharpMcp.ps1
 ```
 
-The script first proves that every exposed MCP tool has a valid canonical skill, Claude adapter, and OpenAI MCP dependency manifest. It validates installer registration with isolated client fixtures, including the Windows PowerShell 5.1 host used by Setup when launched from PowerShell 7 on Windows. It then restores NuGet packages and the checked-in ApiCompat tool, verifies formatting and analyzer rules, builds the complete solution in Release with one worker, and runs every Roslyn behavior and MCP stdio protocol test. It stops immediately and returns a non-zero exit code when any stage fails.
+The script first proves that every exposed MCP tool has a valid canonical skill, Claude adapter, and OpenAI MCP dependency manifest. It validates installer registration with isolated client fixtures and tests the Windows PowerShell 5.1 fallback when launched from PowerShell 7 on Windows. It then restores NuGet packages and the checked-in ApiCompat tool, verifies formatting and analyzer rules, builds the complete solution in Release with one worker, and runs every Roslyn behavior and MCP stdio protocol test. It stops immediately and returns a non-zero exit code when any stage fails.
 
 To restore, build, and test the Release solution directly, run these commands. The script above also runs the skill, installer, release workflow, and formatting checks.
 
@@ -126,6 +126,8 @@ $version = (Get-Content -Raw -LiteralPath .\VERSION).Trim()
 ```
 
 Add `/TASKS="alltools"` to enable both optional tool groups. `/SKIPPOSTINSTALL=1` is reserved for package verification and installs files without copying skills or changing client registrations. Unattended deployment still requires an already elevated process or an interactive UAC response when the SDK is absent; `/VERYSILENT` cannot and should not bypass Windows elevation policy.
+
+Setup redirects registration output to its log and starts PowerShell without a console window. It uses PowerShell 7 when installed under Program Files and uses Windows PowerShell 5.1 if PowerShell 7 is absent or fails to start. If registration still fails to run, Setup leaves the server files installed and returns exit code 10. The Setup log records the host, exit code, and command for a manual retry.
 
 Uninstall removes only client registrations that were originally created by the installer and still point to its installed executable. Pre-existing or subsequently changed registrations are preserved. User skill copies are also retained because they may have been customized after installation.
 
