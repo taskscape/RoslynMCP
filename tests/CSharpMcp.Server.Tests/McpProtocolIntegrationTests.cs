@@ -16,6 +16,8 @@ namespace CSharpMcp.Tests;
 /// </summary>
 public sealed class McpProtocolIntegrationTests
 {
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+
     [Fact]
     public async Task ServerIgnoresApplicationSettingsInTheLaunchDirectory()
     {
@@ -42,7 +44,7 @@ public sealed class McpProtocolIntegrationTests
         }
         finally
         {
-            testRoot.Delete(recursive: true);
+            await DeleteFixtureDirectoryAsync(testRoot);
         }
     }
 
@@ -86,7 +88,7 @@ public sealed class McpProtocolIntegrationTests
             ? "Invalid CSharpMCP log directory" : "file logging unavailable", StringComparison.Ordinal));
         Assert.Contains(standardError, line => line.Contains("solution_overview", StringComparison.Ordinal) &&
             (line.Contains("failed", StringComparison.Ordinal) || line.Contains("error", StringComparison.Ordinal)));
-        Directory.Delete(testRoot, recursive: true);
+        await DeleteFixtureDirectoryAsync(new DirectoryInfo(testRoot));
     }
 
     /// <summary>
@@ -225,7 +227,7 @@ public sealed class McpProtocolIntegrationTests
         }
         finally
         {
-            testRoot.Delete(recursive: true);
+            await DeleteFixtureDirectoryAsync(testRoot);
         }
     }
 
@@ -308,7 +310,36 @@ public sealed class McpProtocolIntegrationTests
         }
         finally
         {
-            testRoot.Delete(recursive: true);
+            await DeleteFixtureDirectoryAsync(testRoot);
+        }
+    }
+
+    [Fact]
+    public async Task FixtureCleanupWaitsForWindowsToReleaseALockedLog()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var testRoot = Directory.CreateTempSubdirectory("CSharpMCP-LogCleanup-");
+        try
+        {
+            Task cleanup;
+            bool waitedForRelease;
+            using (new FileStream(Path.Combine(testRoot.FullName, "server.log"), FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                cleanup = DeleteFixtureDirectoryAsync(testRoot);
+                waitedForRelease = !cleanup.IsCompleted;
+            }
+
+            await cleanup;
+            Assert.True(waitedForRelease);
+            Assert.False(Directory.Exists(testRoot.FullName));
+        }
+        finally
+        {
+            await DeleteFixtureDirectoryAsync(testRoot);
         }
     }
 
@@ -464,6 +495,29 @@ public sealed class McpProtocolIntegrationTests
     private static string GetTestLogDirectory()
     {
         return Path.Combine(Path.GetTempPath(), "CSharpMCP.Tests", "ServerLogs");
+    }
+
+    private static async Task DeleteFixtureDirectoryAsync(DirectoryInfo directory)
+    {
+        var retry = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                directory.Delete(recursive: true);
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+            catch (IOException exception) when (OperatingSystem.IsWindows() && exception.HResult == WindowsSharingViolation &&
+                                                retry.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                // A server or shell handle can still be closing after the MCP client is disposed.
+                await Task.Delay(50);
+            }
+        }
     }
 
     /// <summary>
