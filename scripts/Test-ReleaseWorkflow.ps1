@@ -30,19 +30,22 @@ $triggers = [regex]::Match($workflow, '(?ms)^on:\r?\n(?<body>.*?)(?=^\S|\z)').Gr
 $jobs = [regex]::Match($workflow, '(?ms)^jobs:\r?\n(?<body>.*?)(?=^\S|\z)').Groups['body'].Value
 $verifyJob = [regex]::Match($jobs, '(?ms)^  verify:\r?\n(?<body>.*?)(?=^  \S|\z)').Groups['body'].Value
 $releaseJob = [regex]::Match($jobs, '(?ms)^  release:\r?\n(?<body>.*?)(?=^  \S|\z)').Groups['body'].Value
+$resolveVersion = [regex]::Match($verifyJob, '(?ms)^        id: version\r?\n(?<body>.*?)(?=^      -|\z)').Groups['body'].Value
 
 if ($triggers -notmatch '(?m)^  push:\r?\n    branches:\r?\n      - main\r?$' -or
+    !$triggers.Contains("      - 'v[0-9]+.[0-9]+.[0-9]+'") -or
     $triggers -notmatch '(?m)^  pull_request:\r?$' -or
+    $triggers -notmatch '(?m)^  workflow_dispatch:\r?\n    inputs:\r?\n      release_tag:\r?$' -or
     $triggers -match '(?m)^\s+(?:paths|paths-ignore):')
 {
-    throw 'Verification must run on pushes to main and on pull requests.'
+    throw 'Verification must run on pushes to main, pushes of stable version tags, pull requests, and manual release requests.'
 }
 
 if ($workflow -match '(?m)^concurrency:' -or
     $workflow -notmatch '(?m)^permissions:\r?\n  contents: read\r?$' -or
-    $verifyJob -match '(?m)^\s+(?:if|needs|concurrency):' -or
+    $verifyJob -match '(?m)^    (?:if|needs|concurrency):' -or
     $verifyJob -notmatch '(?m)^        run: \./scripts/Test-CSharpMcp\.ps1\r?$' -or
-    $verifyJob -notmatch '(?m)^        run: \./scripts/Build-Installer\.ps1 -SkipTests\r?$' -or
+    $verifyJob -notmatch '(?m)^        run: \./scripts/Build-Installer\.ps1 -Version \$env:RELEASE_VERSION -SkipTests\r?$' -or
     $verifyJob -match '(?m)\s-SkipInstallerSmokeTest\b' -or
     $verifyJob -match '(?m)^\s+contents: write\r?$')
 {
@@ -50,11 +53,17 @@ if ($workflow -match '(?m)^concurrency:' -or
 }
 
 if ($releaseJob -notmatch '(?m)^    needs: verify\r?$' -or
-    $releaseJob -notmatch "(?m)^    if: github\.ref == 'refs/heads/main' && \(github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'\)\r?$" -or
-    $releaseJob -notmatch '(?m)^          \./scripts/Build-Installer\.ps1 -Version .+ -SkipTests\r?$' -or
+    !$resolveVersion.Contains("if: (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')") -or
+    !$resolveVersion.Contains("github.ref_name || inputs.release_tag") -or
+    !$verifyJob.Contains("format('refs/tags/{0}', inputs.release_tag)") -or
+    !$releaseJob.Contains("if: needs.verify.outputs.tag != ''") -or
+    !$releaseJob.Contains('ref: ${{ needs.verify.outputs.revision }}') -or
+    !$releaseJob.Contains('group: csharpmcp-release-${{ needs.verify.outputs.tag }}') -or
+    !$releaseJob.Contains('git rev-parse --verify "refs/tags/${env:RELEASE_TAG}^{commit}"') -or
+    $releaseJob -notmatch '(?m)^        run: \./scripts/Build-Installer\.ps1 -Version \$env:RELEASE_VERSION -SkipTests\r?$' -or
     $releaseJob -match '(?m)\s-SkipInstallerSmokeTest\b')
 {
-    throw 'Publishing must depend on verification, run only for main release events, and keep the installer smoke test.'
+    throw 'Publishing must depend on verification of the same tagged commit, serialize by tag, and keep the installer smoke test.'
 }
 
 $requiredWorkflowEvidence = @(
@@ -93,6 +102,7 @@ if ($packageTest.IndexOf("Join-Path `$repositoryRoot 'VERSION'", [StringComparis
     throw 'Test-InstallerPackage.ps1 does not derive its default artifact name from VERSION.'
 }
 
+$version = if ($version -eq '9.8.7') { '9.8.6' } else { '9.8.7' }
 $tag = "v$version"
 $revision = '01a4b854bf103f005bf7ff5f15a0d03848872904'
 $installerName = "CSharpMCP-$version-win-x64-Setup.exe"
@@ -115,6 +125,7 @@ function git
             if ($null -eq $fixture.TagCommit) { $global:LASTEXITCODE = 1 }
         }
         'rev-parse' {
+            if ($args[2] -ceq 'HEAD') { return $revision }
             if ($args[2] -cne "refs/tags/${tag}^{commit}") { throw 'The tag must be peeled to a commit.' }
             return $fixture.TagCommit
         }
@@ -220,8 +231,24 @@ if (-not $fixture.Release.isDraft -or 'edit' -in $fixture.Calls)
 $temporaryDirectory = [System.IO.Directory]::CreateDirectory((Join-Path ([System.IO.Path]::GetTempPath()) "CSharpMCP-ReleaseTest-$([guid]::NewGuid().ToString('N'))"))
 $installer = Join-Path $temporaryDirectory.FullName $installerName
 $checksum = Join-Path $temporaryDirectory.FullName $checksumName
+$versionOutputs = Join-Path $temporaryDirectory.FullName 'version-outputs.txt'
+$oldTag = $env:REQUESTED_TAG
+$oldOutputs = $env:GITHUB_OUTPUT
 try
 {
+    $versionScript = [scriptblock]::Create([regex]::Match($resolveVersion, '(?ms)^        run: \|\r?\n(?<body>.+)').Groups['body'].Value)
+    $env:REQUESTED_TAG = $tag
+    $env:GITHUB_OUTPUT = $versionOutputs
+    & $versionScript
+    $actualOutputs = (Get-Content -LiteralPath $versionOutputs) -join "`n"
+    if ($actualOutputs -cne "tag=$tag`nversion=$version`nrevision=$revision")
+    {
+        throw 'The release must use the pushed tag for its version and the checked-out commit for its revision.'
+    }
+
+    $env:REQUESTED_TAG = "$tag-preview"
+    Assert-Failure { & $versionScript } 'Expected a stable three-component release tag'
+
     'installer fixture payload' | Set-Content -LiteralPath $installer
     $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
     $draft = $fixture.Release
@@ -282,9 +309,12 @@ try
 }
 finally
 {
+    $env:REQUESTED_TAG = $oldTag
+    $env:GITHUB_OUTPUT = $oldOutputs
+    [System.IO.File]::Delete($versionOutputs)
     [System.IO.File]::Delete($checksum)
     [System.IO.File]::Delete($installer)
     $temporaryDirectory.Delete()
 }
 
-Write-Host "Validated pull request and main-branch verification, draft recovery, partial uploads, checksum repair, and release publishing for CSharpMCP $version."
+Write-Host 'Validated tag-based publishing, pull request and main-branch verification, draft recovery, partial uploads, and checksum repair.'

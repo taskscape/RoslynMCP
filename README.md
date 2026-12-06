@@ -135,16 +135,17 @@ The packaging definition is [installer/CSharpMCP.iss](installer/CSharpMCP.iss). 
 
 ### Automated GitHub releases
 
-`VERSION` is the authoritative installer release version. The workflow runs `Test-CSharpMcp.ps1` on pull requests and every push to `main`, including pushes that keep the same version. After verification succeeds on `main`, the release job checks whether publishing is needed. It builds and smoke-tests the installer, writes a SHA-256 manifest, and checks both assets on the draft before publishing. Failed uploads leave a private draft. A rerun verifies the existing tag against the workflow commit before resuming the draft.
+The workflow runs `Test-CSharpMcp.ps1` on pull requests, pushes to `main`, and pushes of new stable version tags such as `v2.6.3`. Automatic publishing runs when GitHub receives the new tag, even if its commit was pushed earlier. GitHub Actions uses the workflow at the tagged commit, so the commit must include the tag trigger. The workflow verifies that commit, builds and smoke-tests the installer with the tag's version, and verifies both the installer and its SHA-256 manifest on the draft before publishing. Failed uploads leave a private draft that the workflow can resume.
 
-A complete public release is skipped. If the public installer is present and only its manifest is missing, rerun the workflow from the release commit to regenerate the manifest from that published installer. If the installer is missing, restore the original verified installer and matching manifest or publish a new version.
+[`VERSION`](VERSION) supplies the default server assembly version and local installer version. A tagged release uses the tag's version for both the installer and its bundled server.
 
-To publish a new version:
+A complete public release is skipped. To retry an existing tag or restore its missing checksum, run the workflow on `main` and enter the tag in the `release_tag` input. The workflow checks out the existing tag and verifies its commit. If the installer is missing from a published release, restore the original verified installer and matching manifest or publish a new version.
 
-1. Change `VERSION` to a new stable three-component value such as `2.6.0`.
-2. Commit the version change together with the intended release source.
-3. Push that commit to `main`.
-4. Confirm that the `v2.6.0` GitHub Release contains both `CSharpMCP-2.6.0-win-x64-Setup.exe` and its `.sha256` manifest.
+To publish a tagged version:
+
+1. Create a stable version tag such as `v2.6.3` on the intended commit.
+2. Push the new tag to GitHub with `git push origin v2.6.3`.
+3. Confirm that the `v2.6.3` GitHub Release contains both `CSharpMCP-2.6.3-win-x64-Setup.exe` and its `.sha256` manifest.
 
 The workflow uses only the repository-provided `GITHUB_TOKEN` with `contents: write`; no release secret is required. Run the release contract locally with:
 

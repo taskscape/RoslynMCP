@@ -4,8 +4,15 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to publish or retry (for example, v2.6.3).
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,10 +22,39 @@ jobs:
     name: Verify repository
     runs-on: windows-2025
     timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.version.outputs.revision }}
 
     steps:
       - name: Check out the revision
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
+
+      - name: Resolve and validate the release version
+        id: version
+        if: (github.event_name == 'push' && github.ref_type == 'tag' && github.event.created) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          $tag = $env:REQUESTED_TAG
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z')
+          {
+              throw "Expected a stable three-component release tag, but got '$tag'."
+          }
+
+          $revision = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0)
+          {
+              throw 'Could not resolve the checked-out release commit.'
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$($tag.Substring(1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "revision=$revision" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Install the pinned .NET SDK
         uses: actions/setup-dotnet@v5
@@ -31,24 +67,31 @@ jobs:
 
       - name: Compile and smoke-test the installer
         shell: pwsh
-        run: ./scripts/Build-Installer.ps1 -SkipTests
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: ./scripts/Build-Installer.ps1 -Version $env:RELEASE_VERSION -SkipTests
 
   release:
     name: Build and publish versioned installer
     needs: verify
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: needs.verify.outputs.tag != ''
     permissions:
       contents: write
     concurrency:
-      group: csharpmcp-release-${{ github.ref }}
+      group: csharpmcp-release-${{ needs.verify.outputs.tag }}
       cancel-in-progress: false
     runs-on: windows-2025
     timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
 
     steps:
       - name: Check out the release revision
         uses: actions/checkout@v6
         with:
+          ref: ${{ needs.verify.outputs.revision }}
           fetch-depth: 0
 
       - name: Install the pinned .NET SDK
@@ -56,42 +99,33 @@ jobs:
         with:
           global-json-file: global.json
 
-      - name: Resolve and validate the release version
-        id: version
-        shell: pwsh
-        run: |
-          $version = (Get-Content -LiteralPath './VERSION' -Raw).Trim()
-          if ($version -notmatch '^\d+\.\d+\.\d+$')
-          {
-              throw "VERSION must contain a stable three-component version, but was '$version'."
-          }
-
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
       - name: Determine whether the version needs publishing
         id: release_state
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          $state = ./scripts/Publish-InstallerRelease.ps1 -Operation Determine -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA
+          $tagCommit = git rev-parse --verify "refs/tags/${env:RELEASE_TAG}^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:RELEASE_REVISION)
+          {
+              throw "Tag $env:RELEASE_TAG must point to the verified commit $env:RELEASE_REVISION."
+          }
+
+          $state = ./scripts/Publish-InstallerRelease.ps1 -Operation Determine -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:RELEASE_REVISION
           "state=$state" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Release state for ${env:RELEASE_TAG}: $state"
 
       - name: Build and verify the installer
         if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         shell: pwsh
-        run: |
-          ./scripts/Build-Installer.ps1 -Version '${{ steps.version.outputs.version }}' -SkipTests
+        run: ./scripts/Build-Installer.ps1 -Version $env:RELEASE_VERSION -SkipTests
 
       - name: Create the checksum manifest
         if: steps.release_state.outputs.state == 'create' || steps.release_state.outputs.state == 'resume'
         id: artifact
         shell: pwsh
         run: |
-          $version = '${{ steps.version.outputs.version }}'
+          $version = $env:RELEASE_VERSION
           $installer = [System.IO.Path]::GetFullPath("./installer/output/CSharpMCP-$version-win-x64-Setup.exe")
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf))
           {
@@ -110,22 +144,20 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
           RELEASE_INSTALLER: ${{ steps.artifact.outputs.installer }}
           RELEASE_CHECKSUM: ${{ steps.artifact.outputs.checksum }}
         run: |
-          ./scripts/Publish-InstallerRelease.ps1 -Operation Publish -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA -Installer $env:RELEASE_INSTALLER -Checksum $env:RELEASE_CHECKSUM
+          ./scripts/Publish-InstallerRelease.ps1 -Operation Publish -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:RELEASE_REVISION -Installer $env:RELEASE_INSTALLER -Checksum $env:RELEASE_CHECKSUM
 
       - name: Repair a missing checksum on an existing release
         if: steps.release_state.outputs.state == 'repair-checksum'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          ./scripts/Publish-InstallerRelease.ps1 -Operation RepairChecksum -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:GITHUB_SHA
+          ./scripts/Publish-InstallerRelease.ps1 -Operation RepairChecksum -Tag $env:RELEASE_TAG -Repository $env:GITHUB_REPOSITORY -Revision $env:RELEASE_REVISION
 
       - name: Report an existing release
         if: steps.release_state.outputs.state == 'skip'
         shell: pwsh
-        run: Write-Host 'Release ${{ steps.version.outputs.tag }} already exists; no duplicate release was created.'
+        run: Write-Host "Release $env:RELEASE_TAG already exists; no duplicate release was created."
